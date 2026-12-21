@@ -21,7 +21,7 @@ import {
   type DocState,
 } from '../store/store.ts';
 import { useCursor } from '../store/cursor.ts';
-import type { CutoutItem, CuLayer, Doc, FootprintItem, Item, LineItem, OutlineVertex, PartDef, SymbolItem, TrackItem, ViaItem, ZoneItem } from '../model/types.ts';
+import type { CuLayer, CutoutItem, Doc, FootprintItem, Item, KeepoutItem, LineItem, OutlineVertex, PartDef, SymbolItem, TrackItem, ViaItem, ZoneItem } from '../model/types.ts';
 import { isBoardLayer, isSchematicDoc, isTwoPoint, MM_PER_UNIT, RASTER } from '../model/types.ts';
 import { uid } from '../model/id.ts';
 import { nextDesignator, partLookup, translateItem } from '../model/ops.ts';
@@ -51,7 +51,7 @@ import { takeDragPayload } from './dragPayload.ts';
 import { useT } from '../i18n/i18n.ts';
 import { PcbView } from '../render/PcbView.tsx';
 import { Junctions } from '../render/Junctions.tsx';
-import { copperAt, posture, routingLayer, trackWidthFor } from '../pcb/route.ts';
+import { copperAt, posture, routingLayer, trackWidthFor, viaSizeFor } from '../pcb/route.ts';
 import { cuLayerOf, layerIdOf, pairedLayer, routingStack, viaSpan } from '../pcb/stack.ts';
 import { labelAt, labelLocal, type LabelKind } from '../pcb/silk.ts';
 import { defaultRules } from '../pcb/defaults.ts';
@@ -126,7 +126,7 @@ function anchorOf(it: Item, doc: Doc): Pt {
   const pins = itemPins(it, partLookup(doc));
   if (pins.length) return pins[0];
   if (isTwoPoint(it)) return { x: it.x1, y: it.y1 };
-  if (it.kind === 'zone' || it.kind === 'cutout') return it.points[0] ?? { x: 0, y: 0 };
+  if (it.kind === 'zone' || it.kind === 'cutout' || it.kind === 'keepout') return it.points[0] ?? { x: 0, y: 0 };
   return { x: it.x, y: it.y };
 }
 
@@ -307,7 +307,6 @@ export function Canvas() {
       const stack = routingStack(d.doc);
       const cur = cuLayerOf(d.doc, r.layer);
       if (stack.length < 2 || !cur) return;
-      const rules = d.doc.pcb?.rules ?? defaultRules();
       const prev = r.via;
       let target: CuLayer;
       if (prev && prev.blind === blind) {
@@ -326,7 +325,7 @@ export function Canvas() {
         r.via = { arrived: cur, candidates, blind, ...(through ? {} : { id: uid() }) };
         if (r.via.id) {
           const span = blind ? viaSpan(stack, cur, target) : undefined;
-          const via: ViaItem = { id: r.via.id, kind: 'via', layer: layerIdOf(d.doc, 'top') ?? r.layer, x: at.x, y: at.y, diameter: rules.viaDiameter, drill: rules.viaDrill, ...(r.net ? { net: r.net } : {}), ...span };
+          const via: ViaItem = { id: r.via.id, kind: 'via', layer: layerIdOf(d.doc, 'top') ?? r.layer, x: at.x, y: at.y, ...viaSizeFor(d.doc, r.net), ...(r.net ? { net: r.net } : {}), ...span };
           addItems([via], undefined, false);
         }
       }
@@ -394,6 +393,23 @@ export function Canvas() {
     const layer = d.doc.layers.find((l) => l.role === 'outline')?.id ?? d.currentLayer;
     const cut: CutoutItem = { id: uid(), kind: 'cutout', layer, points: pts };
     addItems([cut]);
+  }, [t]);
+
+  /** A keep-out area, on all copper layers until switched to one in its properties. */
+  const finishKeepout = useCallback(() => {
+    const d = activeDoc();
+    const pts = zonePts.current;
+    zonePts.current = null;
+    setPreview({});
+    if (!d || d.doc.type !== 'PCB' || !pts || pts.length < 3) return;
+    if (!isSimpleOutline(pts)) {
+      toast(t('outline.invalid'), 'error');
+      return;
+    }
+    const layer = routingLayer(d.doc, d.currentLayer);
+    if (!layer) return;
+    const area: KeepoutItem = { id: uid(), kind: 'keepout', layer, points: pts, allLayers: true };
+    addItems([area]);
   }, [t]);
 
   /** Cuts the board along a–b and keeps the piece at `keep`. */
@@ -798,7 +814,7 @@ export function Canvas() {
         const hit = copperAt(d.doc, raw, 4 / d.view.zoom);
         if (hit?.kind === 'via' || rules.copperLayers === 1) return;
         const at = hit?.anchor ?? p;
-        const via: ViaItem = { id: uid(), kind: 'via', layer: layerIdOf(d.doc, 'top') ?? d.currentLayer, x: at.x, y: at.y, diameter: rules.viaDiameter, drill: rules.viaDrill, ...(hit?.net ? { net: hit.net } : {}) };
+        const via: ViaItem = { id: uid(), kind: 'via', layer: layerIdOf(d.doc, 'top') ?? d.currentLayer, x: at.x, y: at.y, ...viaSizeFor(d.doc, hit?.net), ...(hit?.net ? { net: hit.net } : {}) };
         addItems([via]);
         return;
       }
@@ -851,6 +867,7 @@ export function Canvas() {
         return;
       case 'zone':
       case 'cutout':
+      case 'keepout':
         addPolygonPoint(p);
         return;
       case 'place': {
@@ -1016,7 +1033,7 @@ export function Canvas() {
       showRoute(r, routeTarget(d, raw, cuLayerOf(d.doc, r.layer)).at);
       return;
     }
-    if ((s.tool === 'zone' || s.tool === 'outline' || s.tool === 'cutout') && zonePts.current) {
+    if ((s.tool === 'zone' || s.tool === 'outline' || s.tool === 'cutout' || s.tool === 'keepout') && zonePts.current) {
       setPreview({ zone: [...zonePts.current, p] });
       return;
     }
@@ -1153,6 +1170,10 @@ export function Canvas() {
       finishCutout();
       return;
     }
+    if (tl === 'keepout') {
+      finishKeepout();
+      return;
+    }
     if (!d || tl !== 'select') return;
     const hit = hitTest(d, toWorld(e.clientX, e.clientY));
     if (hit) window.dispatchEvent(new CustomEvent('bb:focus-props', { detail: hit.kind === 'text' ? 'text' : 'name' }));
@@ -1173,6 +1194,10 @@ export function Canvas() {
     }
     if (s.tool === 'cutout' && zonePts.current) {
       finishCutout();
+      return;
+    }
+    if (s.tool === 'keepout' && zonePts.current) {
+      finishKeepout();
       return;
     }
     if (s.tool === 'cut' && cutLine.current) {

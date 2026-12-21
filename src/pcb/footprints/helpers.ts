@@ -2,7 +2,7 @@
 // converted to board units once by build(), which also clips the silkscreen
 // where it comes too close to pad copper and derives courtyard and refPos.
 
-import type { FootprintDef, FootprintGraphic, PadDef, PadShape } from '../../model/types.ts';
+import type { FootprintDef, FootprintGraphic, FootprintKeepout, PadDef, PadShape } from '../../model/types.ts';
 import { distToSegment, type Pt } from '../../geometry/geom.ts';
 import { copperShapeBounds, insideConvex, padShapeLocal, type CopperShape } from '../geometry.ts';
 import { mm } from '../units.ts';
@@ -37,6 +37,8 @@ export interface Spec {
   silk: FootprintGraphic[];
   /** component body; the courtyard encloses body and pads */
   body?: Box;
+  /** areas without copper on all layers (under antennas) */
+  keepouts?: (Omit<FootprintKeepout, 'points'> & { points: Pt[] })[];
 }
 
 // ---- pads (mm) -------------------------------------------------------------------------
@@ -242,6 +244,7 @@ export function build(spec: Spec): FootprintDef {
     courtyard: { x: u(cx1), y: u(cy1), w: u(cx2 - cx1), h: u(cy2 - cy1) },
     refPos: { x: u((cx1 + cx2) / 2), y: u(cy1 - 0.8) },
     tags: spec.tags,
+    ...(spec.keepouts ? { keepouts: spec.keepouts.map((k) => ({ ...k, points: k.points.map((p) => ({ x: u(p.x), y: u(p.y) })) })) } : {}),
   };
 }
 

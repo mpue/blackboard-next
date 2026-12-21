@@ -27,6 +27,7 @@ export type Tool =
   | 'zone'
   | 'outline'
   | 'cutout'
+  | 'keepout'
   | 'slot'
   | 'cut';
 

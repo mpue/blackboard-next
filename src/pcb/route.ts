@@ -3,9 +3,10 @@
 
 import type { CuLayer, Doc, FootprintItem } from '../model/types.ts';
 import type { Pt } from '../geometry/geom.ts';
-import { footprintToWorld, isPowerNet, padShapeWorld, padSides, pointGap, trackShape, viaShape } from './geometry.ts';
+import { footprintToWorld, padShapeWorld, padSides, pointGap, trackShape, viaShape } from './geometry.ts';
 import { defaultRules } from './defaults.ts';
 import { copperStack, cuLayerOf, layerIdOf, routingStack, viaLayers } from './stack.ts';
+import { netRulesOf } from './netclass.ts';
 
 export interface CopperHit {
   kind: 'pad' | 'track' | 'via';
@@ -75,9 +76,15 @@ export function posture(a: Pt, b: Pt, diagonalFirst: boolean): Pt[] {
   return [a, mid, b];
 }
 
+/** Track width of a net: its net class, else the design rules (supply nets: the power track width). */
 export function trackWidthFor(doc: Doc, net: string | undefined): number {
-  const rules = doc.pcb?.rules ?? defaultRules();
-  return isPowerNet(net) ? rules.powerTrackWidth : rules.trackWidth;
+  return netRulesOf(doc.pcb?.rules ?? defaultRules())(net).trackWidth;
+}
+
+/** Via size of a net: its net class, else the design rules. */
+export function viaSizeFor(doc: Doc, net: string | undefined): { diameter: number; drill: number } {
+  const r = netRulesOf(doc.pcb?.rules ?? defaultRules())(net);
+  return { diameter: r.viaDiameter, drill: r.viaDrill };
 }
 
 /** Copper layer to route on: the current layer if it is copper, else the default of its side. */

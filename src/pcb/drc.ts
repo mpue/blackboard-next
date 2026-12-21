@@ -1,5 +1,6 @@
-// Design rule check: clearance, shorts, unrouted nets, track widths, drills,
-// annular rings, board edge, courtyard overlaps and dangling copper.
+// Design rule check: clearance (per net class), shorts, unrouted nets, track
+// widths, drills, annular rings, board edge, keep-out areas, courtyard
+// overlaps, silkscreen and dangling copper.
 
 import type { DesignRules, Doc, FootprintItem } from '../model/types.ts';
 import type { Pt } from '../geometry/geom.ts';
@@ -12,6 +13,8 @@ import { silkSources, type Prim } from './fab/layers.ts';
 import { DEFAULT_MIN_SILK_TEXT, DEFAULT_MIN_SILK_WIDTH } from './silk.ts';
 import { mm } from './units.ts';
 import { copperStack, viaLayers } from './stack.ts';
+import { maxClearance, netRulesOf, pairClearance } from './netclass.ts';
+import { keepoutAreas, keepoutBounds, shapeInKeepout } from './keepout.ts';
 
 export type DrcKind =
   | 'clearance'
@@ -30,7 +33,8 @@ export type DrcKind =
   | 'silkTextSize'
   | 'silkOverlap'
   | 'silkOutsideBoard'
-  | 'cutoutOverlap';
+  | 'cutoutOverlap'
+  | 'keepout';
 
 export interface DrcViolation {
   /** stable: kind + sorted item keys */
@@ -59,11 +63,12 @@ export function runDrc(doc: Doc, opts: { zoneFills?: ZoneFills; rules?: DesignRu
   const add = (v: Omit<DrcViolation, 'id' | 'items'>, keys: string[], itemIds: string[]) =>
     out.push({ id: `${v.kind}:${[...new Set(keys)].sort().join('+')}`, ...v, items: [...new Set(itemIds)] });
   const netOf = (i: number) => (objects[i].kind === 'pad' ? objects[i].net : conn.netOfItem.get(objects[i].itemId));
+  const netRules = netRulesOf(rules);
 
-  // clearance between pads, tracks and vias that are not connected
+  // clearance between pads, tracks and vias that are not connected (the larger of both net classes)
   const solid: number[] = [];
   objects.forEach((o, i) => o.shape && solid.push(i));
-  sweepPairs(solid.map((i) => conn.bounds[i]!), rules.clearance, (p, q) => {
+  sweepPairs(solid.map((i) => conn.bounds[i]!), maxClearance(rules), (p, q) => {
     const i = Math.min(solid[p], solid[q]);
     const j = Math.max(solid[p], solid[q]);
     const a = objects[i];
@@ -73,9 +78,10 @@ export function runDrc(doc: Doc, opts: { zoneFills?: ZoneFills; rules?: DesignRu
     const nb = netOf(j);
     if (na && na === nb) return;
     const gap = shapeGap(a.shape!, b.shape!);
-    if (gap >= rules.clearance - EPS) return;
+    const required = pairClearance(netRules, na, nb);
+    if (gap >= required - EPS) return;
     add(
-      { kind: 'clearance', severity: 'error', at: gapMidpoint(a.shape!, b.shape!), nets: netList(na, nb), actual: Math.max(0, gap), required: rules.clearance },
+      { kind: 'clearance', severity: 'error', at: gapMidpoint(a.shape!, b.shape!), nets: netList(na, nb), actual: Math.max(0, gap), required },
       [a.key, b.key],
       [a.itemId, b.itemId],
     );
@@ -88,9 +94,10 @@ export function runDrc(doc: Doc, opts: { zoneFills?: ZoneFills; rules?: DesignRu
       const a = objects[zones[p]];
       const b = objects[zones[q]];
       if (a.sides[0] !== b.sides[0] || a.itemId === b.itemId || a.net === b.net) continue;
-      const g = polyGap(conn.fills[zones[p]]!, conn.fills[zones[q]]!, rules.clearance);
-      if (!g || g.gap >= rules.clearance - FILL_EPS) continue;
-      add({ kind: 'clearance', severity: 'error', at: g.at, nets: netList(a.net, b.net), actual: g.gap, required: rules.clearance }, [a.key, b.key], [a.itemId, b.itemId]);
+      const required = pairClearance(netRules, a.net, b.net);
+      const g = polyGap(conn.fills[zones[p]]!, conn.fills[zones[q]]!, required);
+      if (!g || g.gap >= required - FILL_EPS) continue;
+      add({ kind: 'clearance', severity: 'error', at: g.at, nets: netList(a.net, b.net), actual: g.gap, required }, [a.key, b.key], [a.itemId, b.itemId]);
     }
   }
 
@@ -234,6 +241,20 @@ export function runDrc(doc: Doc, opts: { zoneFills?: ZoneFills; rules?: DesignRu
           add({ kind: 'edgeClearance', severity: 'error', at: e.at, nets: netList(o.net), actual: Math.max(0, e.dist), required: rules.edgeClearance }, [o.key], [o.itemId]);
         }
       }
+    });
+  }
+
+  // keep-out areas: tracks, vias and pads inside (zone fills leave them out by themselves)
+  for (const k of keepoutAreas(doc)) {
+    const kb = keepoutBounds(k.poly);
+    objects.forEach((o, i) => {
+      if (!o.shape) return;
+      const want = o.kind === 'track' ? k.tracks : o.kind === 'via' ? k.vias : o.kind === 'pad' ? k.pads && o.itemId !== k.owner : false;
+      if (!want || !o.sides.some((s) => k.layers.includes(s))) return;
+      const b = conn.bounds[i]!;
+      if (b.x > kb.x2 || b.x + b.w < kb.x1 || b.y > kb.y2 || b.y + b.h < kb.y1) return;
+      const at = shapeInKeepout(o.shape, k.poly);
+      if (at) add({ kind: 'keepout', severity: 'error', at, nets: netList(netOf(i)) }, [o.key, k.key], [o.itemId, k.itemId]);
     });
   }
 

@@ -121,7 +121,7 @@ describe('gerber', () => {
     for (const f of files) {
       expect(f.content).toContain('%FSLAX46Y46*%');
       expect(f.content).toContain('%MOMM*%');
-      expect(f.content).toContain('%TF.GenerationSoftware,BlackBoard,Next,3.0*%');
+      expect(f.content).toContain('%TF.GenerationSoftware,BlackBoard,Next,3.1*%');
       expect(f.content.trimEnd().endsWith('M02*')).toBe(true);
       const lines = f.content.trimEnd().split('\n');
       for (const l of lines) expect(l, `${f.name}: ${l}`).toMatch(/[*%]$/);
@@ -284,6 +284,7 @@ describe('fabrication zip', () => {
         'My_Board-F_Silkscreen.gto',
         'My_Board-B_Silkscreen.gbo',
         'My_Board-Edge_Cuts.gm1',
+        'My_Board-job.gbrjob',
         'My_Board-PTH.drl',
         'My_Board-NPTH.drl',
         'My_Board-pos.csv',

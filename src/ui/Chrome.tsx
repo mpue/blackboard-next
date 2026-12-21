@@ -20,7 +20,7 @@ export function ToolRail() {
   const groups: Command[][] = pcb
     ? [
         [c.select, c.pan],
-        [c.track, c.via, c.zone],
+        [c.track, c.via, c.zone, c.keepout],
         [c.outline, c.cutout, c.slot, c.cutBoard],
         [c.wire, c.box, c.ellipse, c.text],
         [c.measure, c.check, c.drc],
@@ -103,6 +103,7 @@ const HINTS: Record<string, I18nKey> = {
   track: 'hint.track',
   via: 'hint.via',
   zone: 'hint.zone',
+  keepout: 'hint.keepout',
   outline: 'hint.outline',
   cutout: 'hint.cutout',
   slot: 'hint.slot',

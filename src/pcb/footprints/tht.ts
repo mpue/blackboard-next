@@ -436,8 +436,17 @@ function misc(): FootprintDef[] {
  * ESP32-DevKitC V4 plugged in (or soldered) as a module: two rows of 19 pins,
  * 25.4 mm apart (the board's Gerber files, reported on esp32.com), numbered
  * like the symbol: J2 1..19 on the left and J3 as 20..38 on the right, both
- * from the antenna end. The outline is the 27.9 x 54.4 mm board.
+ * from the antenna end. The outline is the 27.9 x 54.4 mm board. Under its
+ * antenna (the first 6 mm) the board gets no copper zones and no vias, and
+ * beyond the first pin row no tracks either (pins 1 and 20 stay reachable).
  */
+const rect = (x1: number, y1: number, x2: number, y2: number) => [
+  { x: x1, y: y1 },
+  { x: x2, y: y1 },
+  { x: x2, y: y2 },
+  { x: x1, y: y2 },
+];
+
 function esp32DevkitC(): FootprintDef {
   const W = 25.4;
   const pads: PadDef[] = [];
@@ -465,6 +474,10 @@ function esp32DevkitC(): FootprintDef {
       line(x1, y1 + 6, x2, y1 + 6),
     ],
     body: { x1, y1, x2, y2 },
+    keepouts: [
+      { points: rect(x1, y1, x2, -1.5) },
+      { points: rect(x1, -1.5, x2, y1 + 6), tracks: false },
+    ],
   });
 }
 

@@ -7,6 +7,7 @@ import { memo } from 'react';
 import type { CopperSide, CuLayer, Doc, FootprintGraphic, FootprintItem, Item, Layer, LayerRole, PadDef, SilkSettings, TrackItem, ViaItem, ZoneItem } from '../model/types.ts';
 import { footprintToWorld, footprintTransform, padSides } from '../pcb/geometry.ts';
 import { copperStack, cuOfLayer, innerColor, viaLayers } from '../pcb/stack.ts';
+import { keepoutAreas } from '../pcb/keepout.ts';
 import { labelSegments, placeLabel, segmentsPath, type PlacedLabel } from '../pcb/silk.ts';
 import { textItemStrokes } from '../pcb/fab/layers.ts';
 import { mm } from '../pcb/units.ts';
@@ -204,6 +205,8 @@ function Zone({ z, color, fill, opacity, hl }: { z: ZoneItem; color: string; fil
 
 // ---- board -------------------------------------------------------------------------------------
 
+const KEEPOUT_COLOR = '#e0564a';
+
 
 export const PcbView = memo(function PcbView({ doc, idPrefix, opts, mirror }: { doc: Doc; idPrefix: string; opts: PcbRenderOptions; mirror: boolean }) {
   const pal = palette(doc.layers, opts.realistic);
@@ -225,7 +228,7 @@ export const PcbView = memo(function PcbView({ doc, idPrefix, opts, mirror }: { 
   const tracks = doc.items.filter((i): i is TrackItem => i.kind === 'track');
   const vias = doc.items.filter((i): i is ViaItem => i.kind === 'via');
   const zones = doc.items.filter((i): i is ZoneItem => i.kind === 'zone');
-  const others = doc.items.filter((i) => i.kind !== 'footprint' && i.kind !== 'track' && i.kind !== 'via' && i.kind !== 'zone' && i.kind !== 'cutout');
+  const others = doc.items.filter((i) => i.kind !== 'footprint' && i.kind !== 'track' && i.kind !== 'via' && i.kind !== 'zone' && i.kind !== 'cutout' && i.kind !== 'keepout');
   const hl = opts.highlight;
   const edge = outlinePath(doc);
   const activeCu = opts.activeLayer ? cuOf.get(opts.activeLayer) : undefined;
@@ -335,6 +338,22 @@ export const PcbView = memo(function PcbView({ doc, idPrefix, opts, mirror }: { 
   const showPadNumbers = !opts.realistic && opts.zoom > 3;
   const outline = byRole('outline');
 
+  /** Keep-out areas hatched; on one layer outlined in its colour. Rules, not copper: hidden in the realistic view. */
+  const keepouts = opts.realistic
+    ? []
+    : keepoutAreas(doc)
+        .filter((k) => k.layers.some(cuVisible))
+        .map((k) => {
+          const pts = k.poly.map((p) => `${p.x},${p.y}`).join(' ');
+          const color = k.layers.length === 1 ? pal.copper(k.layers[0]) : KEEPOUT_COLOR;
+          return (
+            <g key={k.key}>
+              <polygon points={pts} fill={`url(#${idPrefix}-keepout)`} fillOpacity={hl?.has(k.itemId) ? 1 : 0.8} />
+              <polygon points={pts} fill="none" stroke={color} strokeWidth={mm(0.12)} strokeDasharray={`${mm(0.8)} ${mm(0.35)}`} />
+            </g>
+          );
+        });
+
   return (
     <g>
       <defs>
@@ -347,6 +366,9 @@ export const PcbView = memo(function PcbView({ doc, idPrefix, opts, mirror }: { 
           <path d={edge} clipRule="evenodd" />
         </clipPath>
         {clipSilk && silkMask(outerFront)}
+        <pattern id={`${idPrefix}-keepout`} width={mm(0.7)} height={mm(0.7)} patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <line x1={0} y1={0} x2={0} y2={mm(0.7)} stroke={KEEPOUT_COLOR} strokeOpacity={0.6} strokeWidth={mm(0.09)} />
+        </pattern>
       </defs>
       {/* substrate; cut-outs are holes (even-odd) */}
       <path d={edge} fill={pal.substrate} fillRule="evenodd" />
@@ -373,6 +395,7 @@ export const PcbView = memo(function PcbView({ doc, idPrefix, opts, mirror }: { 
           )}
         </g>
         {silkLayer(outerFront, false)}
+        <g>{keepouts}</g>
         {showPadNumbers && footprints.map((fp) => <PadNumbers key={fp.id} fp={fp} color={pal.padText} />)}
       </g>
 

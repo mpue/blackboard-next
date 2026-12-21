@@ -249,6 +249,17 @@ export interface FootprintDef {
   refPos?: { x: number; y: number };
   /** search keywords */
   tags?: string[];
+  /** areas without copper on all layers (antennas) */
+  keepouts?: FootprintKeepout[];
+}
+
+/** Keep-out area of a footprint on all copper layers; what it keeps out unless false. */
+export interface FootprintKeepout {
+  /** polygon in footprint coordinates */
+  points: { x: number; y: number }[];
+  tracks?: boolean;
+  vias?: boolean;
+  pours?: boolean;
 }
 
 /** A text of a footprint on the silkscreen: its designator or its value. */
@@ -337,7 +348,26 @@ export interface CutoutItem extends ItemBase {
   width?: number;
 }
 
-export type PcbItem = FootprintItem | TrackItem | ViaItem | ZoneItem | CutoutItem;
+/**
+ * Rule area: what must stay out of the polygon (`points`, closed implicitly)
+ * on the item layer, or on every copper layer with `allLayers`. Everything is
+ * kept out unless switched off.
+ */
+export interface KeepoutItem extends ItemBase {
+  kind: 'keepout';
+  points: { x: number; y: number }[];
+  allLayers?: boolean;
+  /** false: tracks may pass */
+  tracks?: boolean;
+  /** false: vias may be placed */
+  vias?: boolean;
+  /** false: copper zones may fill the area */
+  pours?: boolean;
+  /** false: pads may lie in the area */
+  pads?: boolean;
+}
+
+export type PcbItem = FootprintItem | TrackItem | ViaItem | ZoneItem | CutoutItem | KeepoutItem;
 
 export type Item = LineItem | BoxItem | EllipseItem | TextItem | ResistorItem | DiodeItem | PartItem | SymbolItem | PcbItem;
 export type ItemKind = Item['kind'];
@@ -380,6 +410,41 @@ export interface DesignRules {
    * used), 2, or an even number up to MAX_COPPER_LAYERS with inner layers.
    */
   copperLayers: number;
+  /** rules for groups of nets; the first class whose patterns match a net applies */
+  netClasses?: NetClass[];
+}
+
+/** Track width, clearance and vias for a group of nets; unset values come from the design rules. */
+export interface NetClass {
+  name: string;
+  /** net names or patterns with * and ? (case insensitive) */
+  nets: string[];
+  /** copper to copper of other nets; between two classes the larger clearance applies */
+  clearance?: number;
+  trackWidth?: number;
+  viaDiameter?: number;
+  viaDrill?: number;
+}
+
+/** Dielectric between two neighbouring copper layers. */
+export interface Dielectric {
+  kind: 'core' | 'prepreg';
+  thickness: number;
+  /** relative permittivity */
+  er: number;
+  /** e.g. FR-4, 7628 */
+  material?: string;
+}
+
+/** Physical layer stack, top to bottom; for the board house and impedance calculation. */
+export interface Stackup {
+  /** copper thickness of the outer and the inner layers */
+  outerCopper: number;
+  innerCopper: number;
+  /** one per gap between copper layers (copperLayers - 1) */
+  dielectrics: Dielectric[];
+  /** solder mask thickness on both sides */
+  mask?: number;
 }
 
 /** Silkscreen (component legend) defaults of a board. */
@@ -410,6 +475,8 @@ export interface PcbSettings {
   cornerRadius?: number;
   /** free board outline (closed polygon, `r`: corner radius at a vertex); the rectangle when absent */
   outline?: OutlineVertex[];
+  /** layer stack with thicknesses; a default stack of 1.6 mm (more for many layers) when absent */
+  stackup?: Stackup;
 }
 
 export interface Doc {
@@ -446,5 +513,5 @@ export function isSchematicDoc(doc: Doc): boolean {
 }
 
 export function isPcbItem(i: Item): i is PcbItem {
-  return i.kind === 'footprint' || i.kind === 'track' || i.kind === 'via' || i.kind === 'zone' || i.kind === 'cutout';
+  return i.kind === 'footprint' || i.kind === 'track' || i.kind === 'via' || i.kind === 'zone' || i.kind === 'cutout' || i.kind === 'keepout';
 }

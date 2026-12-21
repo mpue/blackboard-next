@@ -70,6 +70,7 @@ import {
   Pill,
   ScissorsLineDashed,
   VectorSquare,
+  Ban,
 } from 'lucide-react';
 import {
   activeDoc,
@@ -257,6 +258,7 @@ export const commands = {
   track: tool('track', 'tool.track', Route, 'W', isPcb),
   via: tool('via', 'tool.via', CircleDot, 'Shift+V', isPcb),
   zone: tool('zone', 'tool.zone', SquareDashed, 'Z', isPcb),
+  keepout: tool('keepout', 'tool.keepout', Ban, 'Shift+K', isPcb),
   outline: tool('outline', 'tool.outline', Pentagon, 'Shift+O', isPcb),
   cutout: tool('cutout', 'tool.cutout', SquareDashedX, 'Shift+C', isPcb),
   slot: tool('slot', 'tool.slot', Pill, 'Shift+S', isPcb),

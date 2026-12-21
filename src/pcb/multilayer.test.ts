@@ -280,8 +280,10 @@ describe('fabrication output of multilayer boards', () => {
 
   it('describes the stack in the README', () => {
     const readme = fabricationFiles(fourLayer(), { project: 'p' }).find((f) => f.name === 'README.txt')!.content;
-    expect(readme).toContain('4 copper layers');
-    expect(readme).toContain('Layer stack (top to bottom): L1 F.Cu, L2 In1.Cu, L3 In2.Cu, L4 B.Cu');
+    expect(readme).toContain('4 copper layers, 1.60 mm thick');
+    expect(readme).toContain('Layer stack (top to bottom):');
+    expect(readme).toMatch(/L1 F\.Cu +copper 35\.0 um\n +prepreg +0\.200 mm, er 4\.4, 7628\n +L2 In1\.Cu +copper 17\.5 um\n +core +1\.095 mm/);
+    expect(readme).toContain('L4 B.Cu');
     expect(readme).toMatch(/p-In2_Cu\.g3 +Inner copper In2 \(L3\)/);
     expect(readme).toMatch(/p-B_Cu\.gbl +Bottom copper \(L4\)/);
     expect(readme).toMatch(/p-L2-L3\.drl +Blind\/buried vias from L2 to L3/);

@@ -1,7 +1,8 @@
 // Copper zone (pour) filling. A fill is the zone outline clipped to the board
-// (edge clearance, rounded corners) minus other net copper, NPTH holes and the
-// fills of higher priority zones of other nets, with thermal relief spokes or
-// solid connections to pads of the zone net and dead copper removed.
+// (edge clearance, rounded corners) minus other net copper (with the larger
+// clearance of both net classes), NPTH holes, keep-out areas and the fills of
+// higher priority zones of other nets, with thermal relief spokes or solid
+// connections to pads of the zone net and dead copper removed.
 // Output rings are simple and closed implicitly; outer rings have a positive
 // polygonArea and holes a negative one (counter clockwise in a y-up frame, i.e.
 // clockwise on screen). Render with fill-rule evenodd.
@@ -25,6 +26,8 @@ import {
 import { mm } from './units.ts';
 import { customOutline, cutoutPolygon, cutoutsOf, slotOf } from './outline.ts';
 import { copperStack, cuLayerOf, viaLayers } from './stack.ts';
+import { netRulesOf, type NetRules } from './netclass.ts';
+import { keepoutAreas, type KeepoutArea } from './keepout.ts';
 import {
   boxesTouch,
   capsule,
@@ -95,6 +98,8 @@ interface Ctx {
   sides: Map<CuLayer, SideCopper>;
   fills: Map<string, ZoneFill>;
   avoid: Map<string, PMulti>;
+  netRules: (net: string | undefined) => NetRules;
+  keepouts: KeepoutArea[];
 }
 
 // ---- public API -----------------------------------------------------------------------------
@@ -145,7 +150,8 @@ function context(doc: Doc, opts: ZoneFillOptions): Ctx {
   const zones = doc.items.filter((i): i is ZoneItem => i.kind === 'zone');
   const index = new Map<string, number>();
   doc.items.forEach((it, i) => index.set(it.id, i));
-  return { doc, rules: doc.pcb?.rules ?? defaultRules(), opts, zones, index, stack: copperStack(doc), sides: new Map(), fills: new Map(), avoid: new Map() };
+  const rules = doc.pcb?.rules ?? defaultRules();
+  return { doc, rules, opts, zones, index, stack: copperStack(doc), sides: new Map(), fills: new Map(), avoid: new Map(), netRules: netRulesOf(rules), keepouts: keepoutAreas(doc) };
 }
 
 /** Higher priority first, ties by document order. */
@@ -276,7 +282,7 @@ function emptyFill(clearance: number): ZoneFill {
 function computeZone(ctx: Ctx, zone: ZoneItem): ZoneFill {
   const cached = ctx.fills.get(zone.id);
   if (cached) return cached;
-  const clearance = zone.clearance ?? ctx.rules.clearance;
+  const clearance = zone.clearance ?? ctx.netRules(zone.net || undefined).clearance;
   let res = emptyFill(clearance);
   try {
     res = fill(ctx, zone, clearance);
@@ -315,8 +321,10 @@ function fill(ctx: Ctx, zone: ZoneItem, c: number): ZoneFill {
       }
       continue;
     }
-    if (!boxesTouch(cu.box, box, c + EPS)) continue;
-    const p = shapePoly(cu.shape, c, true);
+    // the larger clearance of the zone and the other net's class
+    const cc = Math.max(c, ctx.netRules(cu.net).clearance);
+    if (!boxesTouch(cu.box, box, cc + EPS)) continue;
+    const p = shapePoly(cu.shape, cc, true);
     if (p) clips.push(p);
     obstacles.push(cu.shape);
   }
@@ -327,14 +335,16 @@ function fill(ctx: Ctx, zone: ZoneItem, c: number): ZoneFill {
     obstacles.push(h);
   }
   if (gaps.length) clips.push(difference(gaps, spokes));
+  for (const k of ctx.keepouts) if (k.pours && k.layers.includes(side)) clips.push([k.poly.map((p): [number, number] => [p.x, p.y])]);
 
   for (const other of ctx.zones) {
     if (other.id === zone.id || cuLayerOf(doc, other.layer) !== side) continue;
     if (net !== undefined && other.net === net) continue;
     if (!outranks(ctx, other, zone)) continue;
     const hz = computeZone(ctx, other);
-    if (!hz.fill.length || !hz.box || !boxesTouch(hz.box, box, c + EPS)) continue;
-    clips.push(avoidRegion(ctx, other.id, hz, c));
+    const cz = Math.max(c, hz.clearance);
+    if (!hz.fill.length || !hz.box || !boxesTouch(hz.box, box, cz + EPS)) continue;
+    clips.push(avoidRegion(ctx, other.id, hz, cz));
   }
 
   const raw = difference(start, clips);

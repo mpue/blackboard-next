@@ -20,6 +20,7 @@ export function translateItem(it: Item, dx: number, dy: number): void {
       break;
     case 'zone':
     case 'cutout':
+    case 'keepout':
       for (const p of it.points) {
         p.x += dx;
         p.y += dy;
@@ -86,6 +87,7 @@ export function rotateItem(doc: Doc, it: Item, deg: number, center: Pt, snap: bo
     }
     case 'zone':
     case 'cutout':
+    case 'keepout':
       it.points = it.points.map(rot);
       break;
   }
@@ -100,7 +102,7 @@ export function snapItem(doc: Doc, it: Item): void {
   if (pins.length) ref = pins[0];
   else if (it.kind === 'line' || it.kind === 'track') ref = { x: it.x1, y: it.y1 };
   else if (it.kind === 'resistor' || it.kind === 'diode') ref = { x: it.x1, y: it.y1 };
-  else if (it.kind === 'zone' || it.kind === 'cutout') ref = it.points[0] ?? { x: 0, y: 0 };
+  else if (it.kind === 'zone' || it.kind === 'cutout' || it.kind === 'keepout') ref = it.points[0] ?? { x: 0, y: 0 };
   else ref = { x: it.x, y: it.y };
   const dx = snapTo(ref.x, RASTER / 2) - ref.x;
   const dy = snapTo(ref.y, RASTER / 2) - ref.y;
@@ -130,6 +132,7 @@ export function flipItem(it: Item, horizontal: boolean, center: Pt): void {
       break;
     case 'zone':
     case 'cutout':
+    case 'keepout':
       it.points = it.points.map((p) => ({ x: fx(p.x), y: fy(p.y) }));
       break;
     case 'footprint': {

@@ -5,7 +5,7 @@ import type { Doc } from '../../model/types.ts';
 import { toMm } from '../units.ts';
 import { holes, type Hole } from './layers.ts';
 import { copperStack } from '../stack.ts';
-import { GENERATOR, safeProjectName, type FabFile } from './types.ts';
+import { GENERATOR, VERSION, safeProjectName, type FabFile } from './types.ts';
 
 const mm3 = (u: number) => {
   const v = toMm(u);
@@ -16,7 +16,7 @@ export function excellon(doc: Doc, hs: Hole[], fileFunction: string): string {
   const sizes = [...new Set(hs.map((h) => mm3(h.d)))].sort((a, b) => parseFloat(a) - parseFloat(b));
   const out = [
     'M48',
-    '; DRILL file {BlackBoard Next 3.0}',
+    `; DRILL file {BlackBoard Next ${VERSION}}`,
     '; FORMAT={-:-/ absolute / metric / decimal}',
     `; #@! TF.GenerationSoftware,${GENERATOR}`,
     `; #@! TF.FileFunction,${fileFunction}`,

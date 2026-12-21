@@ -1,10 +1,11 @@
-// Property fields of PCB items (footprints, tracks, vias, zones) and the
-// footprint assignment of schematic symbols.
+// Property fields of PCB items (footprints, tracks, vias, zones, cut-outs,
+// keep-outs), the net class of a net and the footprint assignment of
+// schematic symbols.
 
 import { useMemo } from 'react';
 import type { Draft } from 'immer';
-import type { CopperSide, CuLayer, CutoutItem, FootprintItem, Item, PcbItem, SymbolItem, TrackItem, ViaItem, ZoneItem } from '../model/types.ts';
-import { activeDoc, openDialog, updateItems, useStore } from '../store/store.ts';
+import type { CopperSide, CuLayer, CutoutItem, FootprintItem, Item, KeepoutItem, PcbItem, SymbolItem, TrackItem, ViaItem, ZoneItem } from '../model/types.ts';
+import { activeDoc, commit, openDialog, updateItems, updatePcbSettings, useStore } from '../store/store.ts';
 import { PenLine } from 'lucide-react';
 import { useT } from '../i18n/i18n.ts';
 import { FOOTPRINTS } from '../pcb/footprints/index.ts';
@@ -15,6 +16,8 @@ import { copperStack, cuOfLayer, viaKind, viaLayers, viaSpan } from '../pcb/stac
 import { mm, toMm } from '../pcb/units.ts';
 import { Check, Field, NumberInput, Select, TextInput } from './primitives.tsx';
 import { placeLabel, type LabelKind } from '../pcb/silk.ts';
+import { assignNetClass, DEFAULT_CLASS, netRulesOf } from '../pcb/netclass.ts';
+import { defaultRules } from '../pcb/defaults.ts';
 
 function edit<T extends Item>(item: T, fn: (it: Draft<T>) => void) {
   updateItems([item.id], (i) => fn(i as Draft<T>));
@@ -247,9 +250,61 @@ function LabelFields({ item, kind }: { item: FootprintItem; kind: LabelKind }) {
 function NetField({ item }: { item: TrackItem | ViaItem }) {
   const t = useT();
   return (
-    <Field label={t('props.net')}>
-      <span className="truncate text-[12px]">{item.net ?? t('pcb.netNone')}</span>
-    </Field>
+    <>
+      <Field label={t('props.net')}>
+        <span className="truncate text-[12px]">{item.net ?? t('pcb.netNone')}</span>
+      </Field>
+      {item.net && <NetClassField net={item.net} />}
+    </>
+  );
+}
+
+/** Net class of a net, and applying its track width and via size to the copper of the net. */
+function NetClassField({ net }: { net: string }) {
+  const t = useT();
+  const rules = useStore((s) => activeDoc(s)?.doc.pcb?.rules) ?? defaultRules();
+  const nr = netRulesOf(rules)(net);
+  const options = [...(rules.netClasses ?? []).map((c) => ({ value: c.name, label: c.name })), { value: DEFAULT_CLASS, label: t('netclass.default') }];
+  const apply = () =>
+    commit((d) => {
+      for (const it of d.items) {
+        if (it.kind === 'track' && it.net === net) it.width = nr.trackWidth;
+        else if (it.kind === 'via' && it.net === net) {
+          it.diameter = nr.viaDiameter;
+          it.drill = nr.viaDrill;
+        }
+      }
+    });
+  return (
+    <>
+      <Field label={t('props.netClass')}>
+        <Select value={nr.className} options={options} onChange={(v) => updatePcbSettings({ rules: assignNetClass(rules, net, v) })} />
+      </Field>
+      <Field label="">
+        <button className="text-left text-[11.5px] text-accent hover:underline" onClick={apply} title={t('netclass.applyHint')}>
+          {t('netclass.apply', { w: toMm(nr.trackWidth).toFixed(2), clr: toMm(nr.clearance).toFixed(2) })}
+        </button>
+      </Field>
+    </>
+  );
+}
+
+/** What a keep-out area keeps out, and on which layers. */
+function KeepoutFields({ item }: { item: KeepoutItem }) {
+  const t = useT();
+  const options = useCopperOptions();
+  return (
+    <>
+      <Check checked={item.allLayers === true} onChange={(v) => edit(item, (i) => (i.allLayers = v || undefined))} label={t('keepout.allLayers')} />
+      {!item.allLayers && (
+        <Field label={t('props.layer')}>
+          <Select value={item.layer} options={options} onChange={(v) => edit(item, (i) => (i.layer = v))} />
+        </Field>
+      )}
+      {(['tracks', 'vias', 'pours', 'pads'] as const).map((k) => (
+        <Check key={k} checked={item[k] !== false} onChange={(v) => edit(item, (i) => (v ? delete i[k] : (i[k] = false)))} label={t(`keepout.${k}`)} />
+      ))}
+    </>
   );
 }
 
@@ -316,6 +371,8 @@ export function PcbItemFields({ item }: { item: PcbItem }) {
       return <ZoneFields item={item} />;
     case 'cutout':
       return <CutoutFields item={item} />;
+    case 'keepout':
+      return <KeepoutFields item={item} />;
   }
 }
 

@@ -186,6 +186,7 @@ export function itemBounds(item: Item, part: PartLookup): Rect {
     case 'via':
       return { x: item.x - item.diameter / 2, y: item.y - item.diameter / 2, w: item.diameter, h: item.diameter };
     case 'zone':
+    case 'keepout':
       return rectOfPoints(item.points);
     case 'cutout':
       return item.width !== undefined ? inflate(rectOfPoints(item.points), item.width / 2) : rectOfPoints(item.points);
@@ -244,7 +245,8 @@ export function hitItem(item: Item, p: Pt, part: PartLookup, tol: number): boole
     case 'via':
       return Math.hypot(p.x - item.x, p.y - item.y) <= item.diameter / 2 + tol;
     case 'zone':
-      // zones usually cover everything else, so they are picked at their outline only
+    case 'keepout':
+      // zones and keep-outs usually cover other items, so they are picked at their outline only
       return nearPolyline(p, item.points, true, tol + 2);
     case 'cutout': {
       if (item.width !== undefined) {

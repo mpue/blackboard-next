@@ -21,7 +21,9 @@ export interface Segment {
   y2: number;
 }
 
-export const GENERATOR = 'BlackBoard,Next,3.0';
+/** major.minor of the app, in the file headers */
+export const VERSION = '3.1';
+export const GENERATOR = `BlackBoard,Next,${VERSION}`;
 
 /** File names must survive every fab upload form. */
 export function safeProjectName(project: string | undefined): string {

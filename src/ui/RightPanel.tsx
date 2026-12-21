@@ -153,6 +153,7 @@ function ItemProperties({ item }: { item: Item }) {
     via: 'pcb.via',
     zone: 'pcb.zone',
     cutout: 'pcb.cutout',
+    keepout: 'pcb.keepout',
   };
   return (
     <Section title={`${t('props.title')} · ${t(kindLabel[item.kind])}`}>

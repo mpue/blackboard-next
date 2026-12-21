@@ -1,15 +1,17 @@
 // Autorouter: a grid based maze router (A* over x, y and copper layer with bend
-// and via costs). It works through the ratsnest shortest first, keeps the
-// clearance to foreign copper by construction (and checks every result exactly)
-// and rips up blocking routes when a connection fails.
+// and via costs). It works through the ratsnest widest net class first, then
+// shortest first, keeps the clearance of the net classes to foreign copper and
+// stays out of keep-out areas by construction (and checks every result
+// exactly) and rips up blocking routes when a connection fails.
 
 import type { CuLayer, DesignRules, Doc, TrackItem, ViaItem } from '../model/types.ts';
 import type { Pt } from '../geometry/geom.ts';
 import { uid } from '../model/id.ts';
 import { copperShapeBounds, footprintToWorld, isPowerNet, shapeGap, trackShape, viaShape, type CopperShape } from './geometry.ts';
 import { computePcbConnectivity, ratsnest } from './connectivity.ts';
-import { trackWidthFor } from './route.ts';
 import { copperStack, layerIdOf, routingStack } from './stack.ts';
+import { DEFAULT_CLASS, netRulesOf } from './netclass.ts';
+import { keepoutAreas, keepoutBounds, polygonSdf, shapeInKeepout, type KeepoutArea } from './keepout.ts';
 import { defaultRules } from './defaults.ts';
 import { shapeCentroid } from './spatial.ts';
 import { mm } from './units.ts';
@@ -73,6 +75,8 @@ interface Cu {
   net: number;
   /** union-find node: island of the copper or route node; -1 for holes */
   node: number;
+  /** clearance of its net class */
+  clr: number;
   /** where tracks attach: pad or via centre; tracks attach anywhere on their centre line */
   anchor?: Pt;
   x1: number;
@@ -81,9 +85,17 @@ interface Cu {
   y2: number;
 }
 
-function makeCu(shape: CopperShape, sides: number, net: number, node: number, anchor?: Pt): Cu {
+function makeCu(shape: CopperShape, sides: number, net: number, node: number, clr: number, anchor?: Pt): Cu {
   const b = copperShapeBounds(shape);
-  return { shape, sides, net, node, anchor, x1: b.x, y1: b.y, x2: b.x + b.w, y2: b.y + b.h };
+  return { shape, sides, net, node, clr, anchor, x1: b.x, y1: b.y, x2: b.x + b.w, y2: b.y + b.h };
+}
+
+/** Track width, clearance and via of a group of connections (net classes with equal values share one). */
+interface RouteClass {
+  width: number;
+  clearance: number;
+  viaDiameter: number;
+  viaDrill: number;
 }
 
 function segDist(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
@@ -194,20 +206,20 @@ class Grid {
   readonly L: number;
   readonly bits: number[];
   readonly widths: number[];
-  readonly clearance: number;
-  readonly viaR: number;
+  readonly clrs: number[];
+  readonly viaRs: number[];
   readonly viaCost: number;
   readonly turn: number[];
   readonly pref: Float64Array;
-  /** static obstacles (pads, existing copper, holes, board edge): [class * L + layer] */
+  /** static obstacles (pads, existing copper, holes, board edge, keep-outs): [class * L + layer]; vias: [class] */
   readonly sT: Int32Array[];
-  readonly sV: Int32Array | undefined;
+  readonly sV: Int32Array[] | undefined;
   /** static obstacles + routes */
   fT: Int32Array[] = [];
-  fV: Int32Array | undefined;
+  fV: Int32Array[] | undefined;
   /** static obstacles + routes that may not be ripped up any more */
   lT: Int32Array[] = [];
-  lV: Int32Array | undefined;
+  lV: Int32Array[] | undefined;
   readonly deadline: number;
   timedOut = false;
   private readonly gc: Float64Array;
@@ -221,16 +233,17 @@ class Grid {
   private hk = new Float64Array(4096);
   private hs = 0;
 
-  constructor(doc: Doc, rules: DesignRules, g: number, bits: number[], widths: number[], o: { viaCost: number; bendCost: number; deadline: number }) {
+  constructor(doc: Doc, rules: DesignRules, g: number, bits: number[], classes: RouteClass[], o: { viaCost: number; bendCost: number; deadline: number }) {
     this.g = g;
     this.nx = Math.floor(doc.width / g) + 1;
     this.ny = Math.floor(doc.height / g) + 1;
     this.N = this.nx * this.ny;
     this.L = bits.length;
     this.bits = bits;
+    const widths = classes.map((c) => c.width);
     this.widths = widths;
-    this.clearance = rules.clearance;
-    this.viaR = rules.viaDiameter / 2;
+    this.clrs = classes.map((c) => c.clearance);
+    this.viaRs = classes.map((c) => c.viaDiameter / 2);
     this.viaCost = o.viaCost;
     this.deadline = o.deadline;
     const b = o.bendCost;
@@ -256,7 +269,7 @@ class Grid {
 
     this.sT = [];
     for (let k = 0; k < widths.length * this.L; k++) this.sT.push(new Int32Array(this.N).fill(FREE));
-    this.sV = this.L >= 2 ? new Int32Array(this.N).fill(FREE) : undefined;
+    this.sV = this.L >= 2 ? classes.map(() => new Int32Array(this.N).fill(FREE)) : undefined;
     const sdf = outlineSdf(doc);
     for (let j = 0; j < this.ny; j++) {
       for (let i = 0; i < this.nx; i++) {
@@ -265,19 +278,43 @@ class Grid {
         for (let c = 0; c < widths.length; c++) {
           if (inside < rules.edgeClearance + widths[c] / 2 + EPS) for (let li = 0; li < this.L; li++) this.sT[c * this.L + li][idx] = BLOCK;
         }
-        if (this.sV && inside < rules.edgeClearance + this.viaR + EPS) this.sV[idx] = BLOCK;
+        if (this.sV) for (let c = 0; c < classes.length; c++) if (inside < rules.edgeClearance + this.viaRs[c] + EPS) this.sV[c][idx] = BLOCK;
       }
     }
   }
 
-  /** Blocking distance (gap to the shape) for tracks of class c around copper with radius rho. */
-  thr(c: number, rho: number): number {
-    const r = this.clearance + this.widths[c] / 2 + rho;
+  /** Blocking distance (gap to the shape) for tracks of class c around copper with radius rho and clearance clr. */
+  thr(c: number, rho: number, clr: number): number {
+    const r = Math.max(this.clrs[c], clr) + this.widths[c] / 2 + rho;
     return Math.sqrt(r * r + (this.g * this.g) / 2) - rho + EPS;
   }
 
-  viaThr(): number {
-    return this.clearance + this.viaR + EPS;
+  viaThr(c: number, clr: number): number {
+    return Math.max(this.clrs[c], clr) + this.viaRs[c] + EPS;
+  }
+
+  /** Blocks the cells where tracks (on the layers in `bits`) or vias would reach into a keep-out area. */
+  markKeepout(k: KeepoutArea, bits: number): void {
+    const { g, nx, ny, L } = this;
+    const C = this.widths.length;
+    const tr = this.widths.map((w) => (k.tracks ? Math.sqrt((w / 2) ** 2 + (g * g) / 2) + EPS : -Infinity));
+    const vr = this.viaRs.map((r) => (k.vias && this.sV ? r + EPS : -Infinity));
+    const m = Math.max(...tr, ...vr);
+    if (m === -Infinity) return;
+    const b = keepoutBounds(k.poly);
+    const i0 = Math.max(0, Math.ceil((b.x1 - m) / g)), i1 = Math.min(nx - 1, Math.floor((b.x2 + m) / g));
+    const j0 = Math.max(0, Math.ceil((b.y1 - m) / g)), j1 = Math.min(ny - 1, Math.floor((b.y2 + m) / g));
+    for (let j = j0; j <= j1; j++) {
+      for (let i = i0; i <= i1; i++) {
+        const d = polygonSdf(k.poly, { x: i * g, y: j * g });
+        if (d >= m) continue;
+        const idx = j * nx + i;
+        for (let c = 0; c < C; c++) {
+          if (d < tr[c]) for (let li = 0; li < L; li++) if (bits & this.bits[li]) this.sT[c * L + li][idx] = BLOCK;
+          if (d < vr[c]) this.sV![c][idx] = BLOCK;
+        }
+      }
+    }
   }
 
   private s0 = 0;
@@ -308,12 +345,12 @@ class Grid {
   }
 
   /** Marks foreign copper into obstacle maps. */
-  mark(cu: Cu, T: Int32Array[], V: Int32Array | undefined): void {
+  mark(cu: Cu, T: Int32Array[], V: Int32Array[] | undefined): void {
     const { g, nx, L } = this;
     const C = this.widths.length;
-    const thr = this.widths.map((_, c) => this.thr(c, cu.shape.r));
-    const tv = V ? this.viaThr() : -Infinity;
-    const m = Math.max(tv, ...thr);
+    const thr = this.widths.map((_, c) => this.thr(c, cu.shape.r, cu.clr));
+    const tv = this.widths.map((_, c) => (V ? this.viaThr(c, cu.clr) : -Infinity));
+    const m = Math.max(...tv, ...thr);
     const j0 = Math.max(0, Math.ceil((cu.y1 - m) / g)), j1 = Math.min(this.ny - 1, Math.floor((cu.y2 + m) / g));
     const net = cu.net;
     for (let j = j0; j <= j1; j++) {
@@ -332,10 +369,13 @@ class Grid {
             else if (o !== net) a[idx] = BLOCK;
           }
         }
-        if (V && d < tv) {
-          const o = V[idx];
-          if (o === FREE) V[idx] = net;
-          else if (o !== net) V[idx] = BLOCK;
+        if (V) {
+          for (let c = 0; c < C; c++) {
+            if (d >= tv[c]) continue;
+            const o = V[c][idx];
+            if (o === FREE) V[c][idx] = net;
+            else if (o !== net) V[c][idx] = BLOCK;
+          }
         }
       }
     }
@@ -343,12 +383,12 @@ class Grid {
 
   resetFull(): void {
     this.fT = this.sT.map((a) => a.slice());
-    this.fV = this.sV?.slice();
+    this.fV = this.sV?.map((a) => a.slice());
   }
 
   initLocked(): void {
     this.lT = this.sT.map((a) => a.slice());
-    this.lV = this.sV?.slice();
+    this.lV = this.sV?.map((a) => a.slice());
   }
 
   /** Grid nodes a track of class c can start from on copper of the own island. */
@@ -507,9 +547,9 @@ class Grid {
       ts[t.node] = sid;
     }
     const hard = soft ? this.lT : this.fT;
-    const hardV = soft ? this.lV : this.fV;
+    const hardV = soft ? this.lV?.[c] : this.fV?.[c];
     const cost = this.fT;
-    const costV = this.fV;
+    const costV = this.fV?.[c];
     const H = (x: number, y: number) => {
       const hx = x < tx1 ? tx1 - x : x > tx2 ? x - tx2 : 0;
       const hy = y < ty1 ? ty1 - y : y > ty2 ? y - ty2 : 0;
@@ -637,7 +677,9 @@ class Grid {
 interface Conn {
   name: string;
   net: number;
-  power: boolean;
+  /** route class, and the class to try when it fails (supply nets without a net class: the signal width) */
+  cls: number;
+  fallback?: number;
   a: Pt;
   b: Pt;
   ia: number;
@@ -666,6 +708,8 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
   const ALL = (1 << stack.length) - 1;
 
   const conn = computePcbConnectivity(doc);
+  const netRules = netRulesOf(rules);
+  const clrOf = (name: string | undefined) => netRules(name).clearance;
   const only = opts.nets ? new Set(opts.nets) : undefined;
   const rats = ratsnest(doc, conn).filter((r) => !only || only.has(r.net));
   const fail = (list: { net: string; a: Pt; b: Pt }[]) => list.map(({ net, a, b }) => ({ net, a, b }));
@@ -691,7 +735,7 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
     let sb = 0;
     for (const s of o.sides) sb |= bitOf(s);
     const anchor = o.kind === 'pad' ? shapeCentroid(o.shape) : o.kind === 'via' ? o.shape.pts[0] : undefined;
-    const cu = makeCu(o.shape, sb, net, conn.island[i], anchor);
+    const cu = makeCu(o.shape, sb, net, conn.island[i], clrOf(name), anchor);
     statics.push(cu);
     if (name) (byNet.get(net) ?? byNet.set(net, []).get(net)!).push(cu);
     islands = Math.max(islands, conn.island[i] + 1);
@@ -701,7 +745,7 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
     if (it.kind !== 'footprint') continue;
     for (const pad of it.footprint.pads) {
       const d = pad.npth ? (pad.drill ?? Math.min(pad.w, pad.h)) : 0;
-      if (d > 0) statics.push(makeCu({ pts: [footprintToWorld(it, pad)], r: d / 2 }, ALL, BLOCK, -1));
+      if (d > 0) statics.push(makeCu({ pts: [footprintToWorld(it, pad)], r: d / 2 }, ALL, BLOCK, -1, rules.clearance));
     }
   }
   const islandOf = (p: Pt, net: string) => {
@@ -709,27 +753,41 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
     return list.find((k) => conn.islandNets.get(k)?.has(net)) ?? list[0] ?? -1;
   };
 
-  const conns: Conn[] = rats.map((r) => ({
-    name: r.net,
-    net: netId(r.net),
-    power: isPowerNet(r.net),
-    a: r.a,
-    b: r.b,
-    ia: islandOf(r.a, r.net),
-    ib: islandOf(r.b, r.net),
-    len: Math.hypot(r.a.x - r.b.x, r.a.y - r.b.y),
-  }));
+  // route classes: net classes with the same values share one set of obstacle maps
+  const classes: RouteClass[] = [];
+  const classIndex = (c: RouteClass) => {
+    const same = (a: number, b: number) => Math.abs(a - b) < 1e-9;
+    let i = classes.findIndex((k) => same(k.width, c.width) && same(k.clearance, c.clearance) && same(k.viaDiameter, c.viaDiameter) && same(k.viaDrill, c.viaDrill));
+    if (i < 0) i = classes.push(c) - 1;
+    return i;
+  };
+  const conns: Conn[] = rats.map((r) => {
+    const nr = netRules(r.net);
+    const cls = classIndex({ width: nr.trackWidth, clearance: nr.clearance, viaDiameter: nr.viaDiameter, viaDrill: nr.viaDrill });
+    const signal = nr.className === DEFAULT_CLASS && isPowerNet(r.net) ? classIndex({ width: rules.trackWidth, clearance: nr.clearance, viaDiameter: nr.viaDiameter, viaDrill: nr.viaDrill }) : cls;
+    return {
+      name: r.net,
+      net: netId(r.net),
+      cls,
+      fallback: signal !== cls ? signal : undefined,
+      a: r.a,
+      b: r.b,
+      ia: islandOf(r.a, r.net),
+      ib: islandOf(r.b, r.net),
+      len: Math.hypot(r.a.x - r.b.x, r.a.y - r.b.y),
+    };
+  });
   const nConn = conns.length;
 
   // grid
   let g = opts.grid && opts.grid > 0 ? opts.grid : mm(0.254);
-  while ((Math.floor(doc.width / g) + 1) * (Math.floor(doc.height / g) + 1) * Math.max(2, sides.length) > MAX_CELLS) g *= 1.25;
-  const signalW = rules.trackWidth;
-  const powerW = trackWidthFor(doc, 'GND');
-  const widths = Math.abs(signalW - powerW) < 1e-9 ? [signalW] : [signalW, powerW];
-  const classOf = (power: boolean) => (power && widths.length > 1 ? 1 : 0);
-  const grid = new Grid(doc, rules, g, sides.map(bitOf), widths, { viaCost: opts.viaCost ?? 12, bendCost: opts.bendCost ?? 2, deadline });
+  const budget = MAX_CELLS / Math.max(1, classes.length / 2);
+  while ((Math.floor(doc.width / g) + 1) * (Math.floor(doc.height / g) + 1) * Math.max(2, sides.length) > budget) g *= 1.25;
+  const grid = new Grid(doc, rules, g, sides.map(bitOf), classes, { viaCost: opts.viaCost ?? 12, bendCost: opts.bendCost ?? 2, deadline });
   for (const cu of statics) grid.mark(cu, grid.sT, grid.sV);
+  const keepouts = keepoutAreas(doc);
+  const keepoutBits = keepouts.map((k) => k.layers.reduce((m, s) => m | bitOf(s), 0));
+  keepouts.forEach((k, i) => grid.markKeepout(k, keepoutBits[i]));
   grid.resetFull();
   grid.initLocked();
   const { N, L, nx } = grid;
@@ -772,13 +830,17 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
   const sdf = outlineSdf(doc);
   const edgeOk = (p: Pt, r: number) => -sdf(p.x, p.y) - r >= rules.edgeClearance + SAFE;
 
-  /** exact clearance check of one piece of copper against foreign copper */
-  const clean = (shape: CopperShape, sides: number, obs: Cu[]): boolean => {
+  /** exact check of one piece of copper (clearance `clr`) against foreign copper, keep-outs and the board edge */
+  const clean = (shape: CopperShape, sides: number, obs: Cu[], clr: number, via = false): boolean => {
     const b = copperShapeBounds(shape);
-    const m = rules.clearance;
     for (const cu of obs) {
+      const m = Math.max(clr, cu.clr);
       if (!(cu.sides & sides) || cu.x1 > b.x + b.w + m || cu.x2 < b.x - m || cu.y1 > b.y + b.h + m || cu.y2 < b.y - m) continue;
-      if (shapeGap(shape, cu.shape) < rules.clearance + SAFE) return false;
+      if (shapeGap(shape, cu.shape) < m + SAFE) return false;
+    }
+    for (let i = 0; i < keepouts.length; i++) {
+      const k = keepouts[i];
+      if ((via ? k.vias : k.tracks) && keepoutBits[i] & sides && shapeInKeepout(shape, k.poly)) return false;
     }
     return shape.pts.every((p) => edgeOk(p, shape.r));
   };
@@ -816,7 +878,8 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
   const routeOne = (k: number, c: number): Route | null => {
     const cn = conns[k];
     if (cn.ia < 0 || cn.ib < 0) return null;
-    const w = widths[c];
+    const cl = classes[c];
+    const w = cl.width;
     const ga = group(cn.net, uf.find(cn.ia));
     const gb = group(cn.net, uf.find(cn.ib));
     const banA = new Set<number>(), banB = new Set<number>();
@@ -841,10 +904,10 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
       let useA = true, useB = true;
       for (let fix = 0; fix < 3; fix++) {
         const geo = geometry(path, sa, ta, useA, useB);
-        const bad = verify(geo, w, obs);
+        const bad = verify(geo, cl, obs);
         if (!bad) {
-          smooth(geo, w, obs);
-          return done(makeRoute(k, cn, geo, w));
+          smooth(geo, cl, obs);
+          return done(makeRoute(k, cn, geo, cl));
         }
         const runs = geo.runs;
         const first = bad.run === 0 && bad.seg === 0 && useA;
@@ -862,7 +925,7 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
           (first ? banS : banT).add(node);
         } else if (bad.via >= 0) {
           const p = geo.vias[bad.via];
-          blockCell(Math.round(p.x / g) + Math.round(p.y / g) * nx, restore, true);
+          blockCell(Math.round(p.x / g) + Math.round(p.y / g) * nx, restore, true, 0, c);
         } else {
           const r = runs[bad.run];
           const p = r.pts[bad.seg], q = r.pts[bad.seg + 1];
@@ -880,34 +943,35 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
 
   const blockCell = (cell: number, restore: [Int32Array, number, number][], via: boolean, li = 0, c = 0) => {
     if (cell < 0 || cell >= N) return;
-    const arrs = via ? (grid.fV ? [grid.fV] : []) : [grid.fT[c * L + li]];
+    const arrs = via ? (grid.fV ? [grid.fV[c]] : []) : [grid.fT[c * L + li]];
     for (const a of arrs) {
       restore.push([a, cell, a[cell]]);
       a[cell] = BLOCK;
     }
   };
 
-  const verify = (geo: Geo, w: number, obs: Cu[]): { run: number; seg: number; via: number } | undefined => {
+  const verify = (geo: Geo, cl: RouteClass, obs: Cu[]): { run: number; seg: number; via: number } | undefined => {
     for (let r = 0; r < geo.runs.length; r++) {
       const { li, pts } = geo.runs[r];
       for (let s = 0; s + 1 < pts.length; s++) {
-        if (!clean({ pts: [pts[s], pts[s + 1]], r: w / 2 }, grid.bits[li], obs)) return { run: r, seg: s, via: -1 };
+        if (!clean({ pts: [pts[s], pts[s + 1]], r: cl.width / 2 }, grid.bits[li], obs, cl.clearance)) return { run: r, seg: s, via: -1 };
       }
     }
     for (let v = 0; v < geo.vias.length; v++) {
-      if (!clean({ pts: [geo.vias[v]], r: rules.viaDiameter / 2 }, ALL, obs)) return { run: -1, seg: -1, via: v };
+      if (!clean({ pts: [geo.vias[v]], r: cl.viaDiameter / 2 }, ALL, obs, cl.clearance, true)) return { run: -1, seg: -1, via: v };
     }
     return undefined;
   };
 
   /** Removes small kinks (off-grid pad centres, grid rounding) where the straight piece is clean. */
-  const smooth = (geo: Geo, w: number, obs: Cu[]) => {
+  const smooth = (geo: Geo, cl: RouteClass, obs: Cu[]) => {
+    const w = cl.width;
     for (const run of geo.runs) {
       const p = run.pts;
       for (let i = 1; i + 1 < p.length; ) {
         const a = p[i - 1], b = p[i], c = p[i + 1];
         const kink = Math.min(Math.hypot(b.x - a.x, b.y - a.y), Math.hypot(c.x - b.x, c.y - b.y)) <= 1.5 * g && segDist(b.x, b.y, a.x, a.y, c.x, c.y) <= 0.5 * g;
-        if (kink && clean({ pts: [a, c], r: w / 2 }, grid.bits[run.li], obs)) {
+        if (kink && clean({ pts: [a, c], r: w / 2 }, grid.bits[run.li], obs, cl.clearance)) {
           p.splice(i, 1);
           if (i > 1) i--;
         } else i++;
@@ -916,20 +980,21 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
     }
   };
 
-  const makeRoute = (k: number, cn: Conn, geo: Geo, w: number): Route => {
+  const makeRoute = (k: number, cn: Conn, geo: Geo, cl: RouteClass): Route => {
     const node = islands + k;
     const tracks: TrackItem[] = [];
     const cu: Cu[] = [];
+    const clr = clrOf(cn.name);
     for (const { li, pts } of geo.runs) {
       for (let s = 0; s + 1 < pts.length; s++) {
-        const t: TrackItem = { id: uid(), kind: 'track', layer: layerIds[li], x1: pts[s].x, y1: pts[s].y, x2: pts[s + 1].x, y2: pts[s + 1].y, width: w, net: cn.name };
+        const t: TrackItem = { id: uid(), kind: 'track', layer: layerIds[li], x1: pts[s].x, y1: pts[s].y, x2: pts[s + 1].x, y2: pts[s + 1].y, width: cl.width, net: cn.name };
         tracks.push(t);
-        cu.push(makeCu(trackShape(t), grid.bits[li], cn.net, node));
+        cu.push(makeCu(trackShape(t), grid.bits[li], cn.net, node, clr));
       }
     }
     const vias = geo.vias.map((p): ViaItem => {
-      const v: ViaItem = { id: uid(), kind: 'via', layer: layerIdOf(doc, 'top') ?? layerIds[0], x: p.x, y: p.y, diameter: rules.viaDiameter, drill: rules.viaDrill, net: cn.name };
-      cu.push(makeCu(viaShape(v), ALL, cn.net, node, p));
+      const v: ViaItem = { id: uid(), kind: 'via', layer: layerIdOf(doc, 'top') ?? layerIds[0], x: p.x, y: p.y, diameter: cl.viaDiameter, drill: cl.viaDrill, net: cn.name };
+      cu.push(makeCu(viaShape(v), ALL, cn.net, node, clr, p));
       return v;
     });
     // same net copper the new copper touches joins its group
@@ -959,7 +1024,7 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
   const blockers = (k: number): Set<number> | null => {
     const cn = conns[k];
     if (cn.ia < 0 || cn.ib < 0) return null;
-    const c = classOf(cn.power);
+    const c = cn.cls;
     const none = new Set<number>();
     const A = grid.attach(group(cn.net, uf.find(cn.ia)), cn.net, c, grid.lT, none);
     const B = grid.attach(group(cn.net, uf.find(cn.ib)), cn.net, c, grid.lT, none);
@@ -967,7 +1032,6 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
     const path = grid.search(cn.net, c, A.values(), B, true);
     if (!path) return null;
     const out = new Set<number>();
-    const tv = grid.viaThr();
     const hit = (p: Pt, bits: number, thr: (cu: Cu) => number) => {
       for (const r of routes) {
         if (!r || r.net === cn.net || out.has(r.conn) || rips[r.conn] >= maxRips) continue;
@@ -979,20 +1043,20 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
       const cell = n - li * N;
       const p = cellPt(n);
       const o = grid.fT[c * L + li][cell];
-      if (o !== FREE && o !== cn.net) hit(p, grid.bits[li], (cu) => grid.thr(c, cu.shape.r));
+      if (o !== FREE && o !== cn.net) hit(p, grid.bits[li], (cu) => grid.thr(c, cu.shape.r, cu.clr));
       if (i > 0 && path[i - 1] % N === cell) {
-        const v = grid.fV?.[cell] ?? FREE;
-        if (v !== FREE && v !== cn.net) hit(p, ALL, () => tv);
+        const v = grid.fV?.[c][cell] ?? FREE;
+        if (v !== FREE && v !== cn.net) hit(p, ALL, (cu) => grid.viaThr(c, cu.clr));
       }
     });
     return out;
   };
 
-  // order: supply nets first (wide tracks), then shortest first
-  const order = conns.map((_, k) => k).sort((p, q) => Number(conns[q].power) - Number(conns[p].power) || conns[p].len - conns[q].len);
+  // order: wide tracks first (supply nets), then shortest first
+  const order = conns.map((_, k) => k).sort((p, q) => classes[conns[q].cls].width - classes[conns[p].cls].width || conns[p].len - conns[q].len);
   const routeAny = (k: number) => {
-    const c = classOf(conns[k].power);
-    return routeOne(k, c) ?? (c > 0 && !grid.timedOut ? routeOne(k, 0) : null);
+    const { cls, fallback } = conns[k];
+    return routeOne(k, cls) ?? (fallback !== undefined && !grid.timedOut ? routeOne(k, fallback) : null);
   };
   const countSatisfied = () => conns.reduce((s, _, k) => s + Number(satisfied(k)), 0);
   const expired = () => grid.timedOut || (grid.timedOut = performance.now() > deadline);

@@ -8,7 +8,10 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { Doc } from '../model/types.ts';
 import { buildBoard, viewPose, type ViewName } from './board.ts';
-import { BOARD_THICKNESS, componentBody, disposeModelCache } from './models.ts';
+import { componentBody, disposeModelCache } from './models.ts';
+import { boardThickness, stackupOf } from '../pcb/stackup.ts';
+import { copperStack } from '../pcb/stack.ts';
+import { toMm } from '../pcb/units.ts';
 import { boardTextures, type BoardTextures } from './textures.ts';
 
 export interface Viewer {
@@ -220,11 +223,13 @@ export function createViewer(host: HTMLElement): Viewer {
     async setBoard(doc, zoneFills) {
       const my = ++token;
       clearContent();
-      const b = buildBoard(doc, BOARD_THICKNESS);
+      // as thick as its layer stack
+      const thickness = toMm(boardThickness(stackupOf(doc), copperStack(doc).length));
+      const b = buildBoard(doc, thickness);
       content.add(b.group);
       parts = new THREE.Group();
       parts.name = 'parts';
-      for (const it of doc.items) if (it.kind === 'footprint') parts.add(componentBody(it, BOARD_THICKNESS));
+      for (const it of doc.items) if (it.kind === 'footprint') parts.add(componentBody(it, thickness));
       parts.visible = partsVisible;
       content.add(parts);
       board = { width: b.width, height: b.height };

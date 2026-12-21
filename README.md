@@ -78,6 +78,19 @@ admin rights are needed: the simulation runs **NGSpice compiled to WebAssembly**
   every plated GND pad with thermal reliefs), PageUp/PageDown switch the copper layer.
   Through, **blind and buried vias** (type and first/last layer in the properties); layers
   that still carry items are not removed
+- **Layer stack**: thickness of copper and of every prepreg and core with its permittivity
+  (*PCB → Design rules → Layer stack*, default stacks of 1.6 to 2.4 mm), the board
+  thickness follows into the 3D view; an impedance calculator gives the single ended and
+  differential impedance of a track on any layer (microstrip outside, stripline inside)
+  and the width for a target such as 50 Ω or 90 Ω differential
+- **Net classes**: track width, clearance and via size for groups of nets, by name or
+  pattern (`USB_D*`); interactive routing, autorouter, copper zones and DRC use them
+  (between two classes the larger clearance applies). The properties of a track or via
+  move its net to another class and apply the class width to the whole net
+- **Keep-out areas** (Shift+K): no tracks, vias, copper zones or pads, on one or all
+  copper layers; zones leave them empty, the autorouter goes around, the DRC reports
+  copper inside. Footprints can bring their own (no copper under the antenna of the
+  ESP32 DevKitC)
 - **Silkscreen**: designators and values are separate labels per part, drawn in the same
   stroke font the Gerber files use; drag them on the board, set height, stroke and angle
   per part or for all (*PCB → Silkscreen*), print values or not. Silkscreen is clipped at
@@ -98,15 +111,17 @@ admin rights are needed: the simulation runs **NGSpice compiled to WebAssembly**
   alternate per layer) with rip-up & reroute, runs in the background; unroute all or
   single nets, select connected tracks (U)
 - Ratsnest, net highlighting (K), cross probing between schematic and PCB
-- Design rule check (Shift+D): clearance per copper layer, shorts, unrouted nets, track
-  width, drill, annular ring, board edge and cut-outs, overlapping parts, via layers,
+- Design rule check (Shift+D): clearance per copper layer and net class, shorts, unrouted
+  nets, track width, drill, annular ring, board edge and cut-outs, keep-out areas,
+  overlapping parts, via layers,
   silkscreen on pads, too thin or too small, overlapping labels, outside the board — with
   markers on the board
 - Design rules with presets for PCB manufacturers and for home etching
 - Fabrication output: Gerber X2 (copper incl. inner layers `In1_Cu.g2` …, mask, paste,
   silkscreen, edge cuts), Excellon drill files (plated, non plated, one per blind/buried
-  layer pair), pick & place (part centres), BOM, a README with the layer stack — one zip
-  ready for upload; 1:1 artwork for toner transfer / UV exposure
+  layer pair), a Gerber job file (`.gbrjob`: size, thickness, material stack, design
+  rules), pick & place (part centres), BOM, a README with the layer stack — one zip ready
+  for upload; 1:1 artwork for toner transfer / UV exposure
 - Layer colour view, realistic view (solder mask, HASL pads, silkscreen) and a 3D view
   (key 3) with component bodies
 - **KiCad**: import `.kicad_mod` footprints (KiCad 5–8, several files at once, e.g. a
