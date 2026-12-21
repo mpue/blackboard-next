@@ -6,13 +6,12 @@
 // polygonArea and holes a negative one (counter clockwise in a y-up frame, i.e.
 // clockwise on screen). Render with fill-rule evenodd.
 
-import type { CopperSide, DesignRules, Doc, ZoneItem } from '../model/types.ts';
+import type { CuLayer, DesignRules, Doc, ZoneItem } from '../model/types.ts';
 import type { Pt } from '../geometry/geom.ts';
 import { defaultRules } from './defaults.ts';
 import {
   circleShape,
   copperShapeBounds,
-  copperSideOfLayer,
   footprintToWorld,
   padShapeWorld,
   padSides,
@@ -24,7 +23,8 @@ import {
   type CopperShape,
 } from './geometry.ts';
 import { mm } from './units.ts';
-import { customOutline } from './outline.ts';
+import { customOutline, cutoutPolygon, cutoutsOf, slotOf } from './outline.ts';
+import { copperStack, cuLayerOf, viaLayers } from './stack.ts';
 import {
   boxesTouch,
   capsule,
@@ -91,7 +91,8 @@ interface Ctx {
   opts: ZoneFillOptions;
   zones: ZoneItem[];
   index: Map<string, number>;
-  sides: Map<CopperSide, SideCopper>;
+  stack: CuLayer[];
+  sides: Map<CuLayer, SideCopper>;
   fills: Map<string, ZoneFill>;
   avoid: Map<string, PMulti>;
 }
@@ -144,7 +145,7 @@ function context(doc: Doc, opts: ZoneFillOptions): Ctx {
   const zones = doc.items.filter((i): i is ZoneItem => i.kind === 'zone');
   const index = new Map<string, number>();
   doc.items.forEach((it, i) => index.set(it.id, i));
-  return { doc, rules: doc.pcb?.rules ?? defaultRules(), opts, zones, index, sides: new Map(), fills: new Map(), avoid: new Map() };
+  return { doc, rules: doc.pcb?.rules ?? defaultRules(), opts, zones, index, stack: copperStack(doc), sides: new Map(), fills: new Map(), avoid: new Map() };
 }
 
 /** Higher priority first, ties by document order. */
@@ -160,7 +161,7 @@ const toBox = (s: CopperShape): Box => {
   return { x1: r.x, y1: r.y, x2: r.x + r.w, y2: r.y + r.h };
 };
 
-function sideCopper(ctx: Ctx, side: CopperSide): SideCopper {
+function sideCopper(ctx: Ctx, side: CuLayer): SideCopper {
   let sc = ctx.sides.get(side);
   if (sc) return sc;
   sc = { copper: [], holes: [] };
@@ -173,7 +174,7 @@ function sideCopper(ctx: Ctx, side: CopperSide): SideCopper {
           sc.holes.push(pad.drill ? circleShape(c, pad.drill / 2) : padShapeWorld(it, pad));
           continue;
         }
-        if (!padSides(it, pad).includes(side)) continue;
+        if (!padSides(it, pad, ctx.stack).includes(side)) continue;
         const shape = padShapeWorld(it, pad);
         const round = pad.shape === 'circle';
         const hw = round ? shape.r : pad.w / 2;
@@ -181,10 +182,11 @@ function sideCopper(ctx: Ctx, side: CopperSide): SideCopper {
         sc.copper.push({ shape, net: it.nets[pad.num] || undefined, box: toBox(shape), pad: { c, rot: padWorldRotation(it, pad), hw, hh } });
       }
     } else if (it.kind === 'track') {
-      if (copperSideOfLayer(doc, it.layer) !== side) continue;
+      if (cuLayerOf(doc, it.layer) !== side) continue;
       const shape = trackShape(it);
       sc.copper.push({ shape, net: it.net || undefined, box: toBox(shape) });
     } else if (it.kind === 'via') {
+      if (!viaLayers(it, ctx.stack).includes(side)) continue;
       const shape = viaShape(it);
       sc.copper.push({ shape, net: it.net || undefined, box: toBox(shape) });
     }
@@ -211,16 +213,34 @@ function boardRing(doc: Doc, rules: DesignRules): PRing {
   return roundedConvex([{ x: x1, y: y1 }, { x: x2, y: y1 }, { x: x2, y: y2 }, { x: x1, y: y2 }], rho, false, CHORD);
 }
 
-/** Area copper may use: the board inset by the edge clearance (rectangle or free outline). */
+/** Area copper may use: the board inset by the edge clearance (rectangle or free outline), without the cut-outs. */
 function boardArea(doc: Doc, rules: DesignRules): Geom {
   const poly = customOutline(doc);
-  if (!poly) return [boardRing(doc, rules)];
   const e = rules.edgeClearance;
-  const ring: PRing = poly.map((p) => [p.x, p.y]);
-  if (e <= 0) return [ring];
-  // a band of the edge clearance along every edge is cut away
-  const bands = poly.map((p, i) => [capsule(poly[(i + poly.length - 1) % poly.length], p, e, CHORD)] as PPolygon);
-  return difference([ring], bands);
+  let area: Geom = [boardRing(doc, rules)];
+  if (poly) {
+    const ring: PRing = poly.map((p) => [p.x, p.y]);
+    // a band of the edge clearance along every edge is cut away
+    area = e <= 0 ? [ring] : difference([ring], edgeBands(poly, e));
+  }
+  const cuts: PPolygon[] = [];
+  for (const c of cutoutsOf(doc)) {
+    const s = slotOf(c);
+    if (s) {
+      cuts.push([capsule(s.a, s.b, s.r + Math.max(e, 0), CHORD)]);
+      continue;
+    }
+    const cp = cutoutPolygon(c);
+    if (cp.length < 3) continue;
+    cuts.push([cp.map((p): [number, number] => [p.x, p.y])]);
+    if (e > 0) cuts.push(...edgeBands(cp, e));
+  }
+  return cuts.length ? difference(area, cuts) : area;
+}
+
+/** Capsules of radius e along the edges of a closed polygon. */
+function edgeBands(poly: Pt[], e: number): PPolygon[] {
+  return poly.map((p, i) => [capsule(poly[(i + poly.length - 1) % poly.length], p, e, CHORD)] as PPolygon);
 }
 
 /** Rounded convex shape inflated by d (d may be negative down to -r). */
@@ -269,7 +289,7 @@ function computeZone(ctx: Ctx, zone: ZoneItem): ZoneFill {
 
 function fill(ctx: Ctx, zone: ZoneItem, c: number): ZoneFill {
   const { doc, rules, opts } = ctx;
-  const side = copperSideOfLayer(doc, zone.layer);
+  const side = cuLayerOf(doc, zone.layer);
   if (!side || zone.points.length < 3) return emptyFill(c);
   const gap = opts.thermalGap ?? c;
   const spokeW = opts.spokeWidth ?? Math.max(rules.trackWidth, mm(0.3));
@@ -309,7 +329,7 @@ function fill(ctx: Ctx, zone: ZoneItem, c: number): ZoneFill {
   if (gaps.length) clips.push(difference(gaps, spokes));
 
   for (const other of ctx.zones) {
-    if (other.id === zone.id || copperSideOfLayer(doc, other.layer) !== side) continue;
+    if (other.id === zone.id || cuLayerOf(doc, other.layer) !== side) continue;
     if (net !== undefined && other.net === net) continue;
     if (!outranks(ctx, other, zone)) continue;
     const hz = computeZone(ctx, other);

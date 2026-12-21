@@ -1,15 +1,34 @@
 import { create } from 'zustand';
 import { produce, type Draft } from 'immer';
 import type { BoardType, Doc, EdgeType, FootprintDef, Item, Layer, PartDef, PcbSettings, ShapeStyle, SpiceModel, SymbolDef } from '../model/types.ts';
-import { isBoardLayer, RASTER } from '../model/types.ts';
+import { isBoardLayer, isCopperRole, RASTER } from '../model/types.ts';
 import { defaultLayers } from '../io/legacy.ts';
 import { createPcbDoc } from '../pcb/defaults.ts';
+import { layersForCount, type StackChange } from '../pcb/stack.ts';
 import { uid } from '../model/id.ts';
 import { cloneItems, flipItem, rotateItem, selectionBounds, translateItem } from '../model/ops.ts';
 import { applyAttachments, collectAttachments, type Attachment } from '../model/magnet.ts';
 import type { Pt } from '../geometry/geom.ts';
 
-export type Tool = 'select' | 'pan' | 'wire' | 'box' | 'ellipse' | 'text' | 'measure' | 'resistor' | 'diode' | 'check' | 'place' | 'track' | 'via' | 'zone' | 'outline';
+export type Tool =
+  | 'select'
+  | 'pan'
+  | 'wire'
+  | 'box'
+  | 'ellipse'
+  | 'text'
+  | 'measure'
+  | 'resistor'
+  | 'diode'
+  | 'check'
+  | 'place'
+  | 'track'
+  | 'via'
+  | 'zone'
+  | 'outline'
+  | 'cutout'
+  | 'slot'
+  | 'cut';
 
 export type Placement = { kind: 'part'; ref: string } | { kind: 'symbol'; def: SymbolDef } | { kind: 'footprint'; def: FootprintDef };
 
@@ -116,6 +135,8 @@ interface State {
     | { kind: 'boardProps' }
     | { kind: 'symbolFromSelection' }
     | { kind: 'pcbRules' }
+    | { kind: 'silk' }
+    | { kind: 'outline' }
     | { kind: 'scaleDesigner' }
     | { kind: 'partEditor'; def?: PartDef; itemId?: string }
     | { kind: 'footprintEditor'; itemId?: string; def?: FootprintDef };
@@ -437,6 +458,13 @@ export function deleteSelection() {
   select([]);
 }
 
+export function removeItems(ids: string[]) {
+  const gone = new Set(ids);
+  commit((d) => {
+    d.items = d.items.filter((i) => !gone.has(i.id));
+  });
+}
+
 export function updateItems(ids: string[], recipe: (it: Draft<Item>) => void) {
   const set_ = new Set(ids);
   commit((d) => {
@@ -522,13 +550,13 @@ export function moveSelectionToLayer(layerId: string) {
   const ds = activeDoc();
   if (!ds) return;
   const role = ds.doc.layers.find((l) => l.id === layerId)?.role;
-  const copper = role === 'top-copper' || role === 'bottom-copper';
+  const copper = isCopperRole(role);
   updateItems(ds.selection, (it) => {
     // copper items only move between copper layers; footprints change sides
     if (it.kind === 'via') return;
     if ((it.kind === 'track' || it.kind === 'zone') && !copper) return;
     if (it.kind === 'footprint') {
-      if (!copper) return;
+      if (role !== 'top-copper' && role !== 'bottom-copper') return;
       const side = role === 'top-copper' ? 'top' : 'bottom';
       if (side !== it.side) {
         it.side = side;
@@ -628,11 +656,24 @@ export function moveLayer(id: string, dir: -1 | 1) {
   });
 }
 
-export function updatePcbSettings(patch: Partial<PcbSettings>) {
+/**
+ * Changes the PCB settings; a new copper layer count adds or removes inner
+ * layers. Inner layers that still carry items are not removed: the change is
+ * refused and the blocking layers are returned.
+ */
+export function updatePcbSettings(patch: Partial<PcbSettings>): StackChange['blocked'] {
+  const ds = activeDoc();
+  if (!ds?.doc.pcb) return [];
+  const count = patch.rules?.copperLayers;
+  const change = count !== undefined && count !== ds.doc.pcb.rules.copperLayers ? layersForCount(ds.doc, count) : undefined;
+  if (change?.blocked.length) return change.blocked;
   commit((d) => {
     if (!d.pcb) return;
     Object.assign(d.pcb, patch);
+    if (change) d.layers = change.layers as Draft<Layer>[];
   });
+  if (change && !change.layers.some((l) => l.id === ds.currentLayer)) setCurrentLayer(change.layers.find((l) => l.role === 'top-copper')?.id ?? change.layers[0].id);
+  return [];
 }
 
 export function updateDoc(patch: Partial<Pick<Doc, 'width' | 'height' | 'type' | 'backgroundImage'>>) {

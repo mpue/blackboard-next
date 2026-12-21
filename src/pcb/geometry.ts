@@ -3,7 +3,7 @@
 // a segment + r, a rectangle is four corners + 0 and a rounded rectangle is a
 // smaller rectangle + its corner radius. Distances between such shapes are exact.
 
-import type { CopperSide, Doc, FootprintItem, PadDef, TrackItem, ViaItem } from '../model/types.ts';
+import type { CuLayer, FootprintItem, PadDef, TrackItem, ViaItem } from '../model/types.ts';
 import { distToSegment, rotatePt, type Pt, type Rect } from '../geometry/geom.ts';
 
 export interface CopperShape {
@@ -177,20 +177,10 @@ export function pointGap(p: Pt, s: CopperShape): number {
 
 // ---- layers --------------------------------------------------------------------------------
 
-/** Copper side of a layer, undefined for non copper layers. */
-export function copperSideOfLayer(doc: Doc, layerId: string): CopperSide | undefined {
-  const role = doc.layers.find((l) => l.id === layerId)?.role;
-  return role === 'top-copper' ? 'top' : role === 'bottom-copper' ? 'bottom' : undefined;
-}
-
-export function layerOfRole(doc: Doc, role: NonNullable<Doc['layers'][number]['role']>): string | undefined {
-  return doc.layers.find((l) => l.role === role)?.id;
-}
-
-/** Copper sides a pad exists on. */
-export function padSides(fp: Pick<FootprintItem, 'side'>, pad: PadDef): CopperSide[] {
+/** Copper layers a pad exists on: plated holes go through the whole stack. */
+export function padSides(fp: Pick<FootprintItem, 'side'>, pad: PadDef, stack: readonly CuLayer[]): CuLayer[] {
   if (pad.npth) return [];
-  if (pad.drill) return ['top', 'bottom'];
+  if (pad.drill) return [...stack];
   return [fp.side];
 }
 

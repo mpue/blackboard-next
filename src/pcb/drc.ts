@@ -3,11 +3,15 @@
 
 import type { DesignRules, Doc, FootprintItem } from '../model/types.ts';
 import type { Pt } from '../geometry/geom.ts';
-import { copperShapeBounds, footprintToWorld, polygonDistance, shapeGap, type CopperShape } from './geometry.ts';
+import { copperShapeBounds, footprintToWorld, padShapeWorld, padSides, polygonDistance, shapeGap, type CopperShape } from './geometry.ts';
 import { defaultRules } from './defaults.ts';
 import { computePcbConnectivity, contactPoint, ratsnest, unroutedNets, type PcbConnectivity, type ZoneFills } from './connectivity.ts';
 import { gapMidpoint, polyGap, shapeCentroid, sweepPairs } from './spatial.ts';
-import { customOutline, insidePolygon, nearestOutlinePoint } from './outline.ts';
+import { boardSdf as outlineSdf, customOutline, cutoutPolygon, cutoutSdf, cutoutsOf, insidePolygon, nearestOutlinePoint, outerSdf } from './outline.ts';
+import { silkSources, type Prim } from './fab/layers.ts';
+import { DEFAULT_MIN_SILK_TEXT, DEFAULT_MIN_SILK_WIDTH } from './silk.ts';
+import { mm } from './units.ts';
+import { copperStack, viaLayers } from './stack.ts';
 
 export type DrcKind =
   | 'clearance'
@@ -19,7 +23,14 @@ export type DrcKind =
   | 'edgeClearance'
   | 'outsideBoard'
   | 'courtyardOverlap'
-  | 'unconnectedItem';
+  | 'unconnectedItem'
+  | 'viaLayers'
+  | 'silkOverPad'
+  | 'silkWidth'
+  | 'silkTextSize'
+  | 'silkOverlap'
+  | 'silkOutsideBoard'
+  | 'cutoutOverlap';
 
 export interface DrcViolation {
   /** stable: kind + sorted item keys */
@@ -106,6 +117,7 @@ export function runDrc(doc: Doc, opts: { zoneFills?: ZoneFills; rules?: DesignRu
   // per item rules
   const footprints: FootprintItem[] = [];
   const onCopper = new Set(objects.map((o) => o.itemId));
+  const stack = copperStack(doc);
   for (const it of doc.items) {
     if (it.kind === 'track' && onCopper.has(it.id) && it.width < rules.minTrackWidth - EPS) {
       add({ kind: 'trackWidth', severity: 'error', at: { x: (it.x1 + it.x2) / 2, y: (it.y1 + it.y2) / 2 }, nets: netList(conn.netOfItem.get(it.id)), actual: it.width, required: rules.minTrackWidth }, [it.id], [it.id]);
@@ -114,6 +126,9 @@ export function runDrc(doc: Doc, opts: { zoneFills?: ZoneFills; rules?: DesignRu
       if (it.drill < rules.minDrill - EPS) add({ kind: 'drill', severity: 'error', at, actual: it.drill, required: rules.minDrill }, [it.id], [it.id]);
       const ring = (it.diameter - it.drill) / 2;
       if (ring < rules.minAnnularRing - EPS) add({ kind: 'annularRing', severity: 'error', at, actual: ring, required: rules.minAnnularRing }, [it.id], [it.id]);
+      // blind/buried vias must connect at least two layers that exist
+      const span = it.from && it.to ? [it.from, it.to] : [];
+      if (span.some((cu) => !stack.includes(cu)) || viaLayers(it, stack).length < 2) add({ kind: 'viaLayers', severity: 'error', at, nets: netList(conn.netOfItem.get(it.id)) }, [it.id], [it.id]);
     } else if (it.kind === 'footprint') {
       footprints.push(it);
       it.footprint.pads.forEach((pad, i) => {
@@ -131,6 +146,39 @@ export function runDrc(doc: Doc, opts: { zoneFills?: ZoneFills; rules?: DesignRu
   const custom = customOutline(doc);
   if (custom) customEdgeChecks(custom);
   else rectEdgeChecks();
+
+  // cut-outs and slots are board edges as well
+  const outer = outerSdf(doc);
+  for (const c of cutoutsOf(doc)) {
+    const poly = cutoutPolygon(c);
+    if (poly.length < 3) continue;
+    const sdf = cutoutSdf(c);
+    const edges = poly.map((p, i) => [poly[(i + poly.length - 1) % poly.length], p]);
+    const box = copperShapeBounds({ pts: poly, r: 0 });
+    const m = rules.edgeClearance + EPS;
+    const beyond = poly.find((p) => outer(p.x, p.y) > EPS);
+    if (beyond) add({ kind: 'cutoutOverlap', severity: 'warning', at: beyond }, [c.id], [c.id]);
+    objects.forEach((o, i) => {
+      const b = conn.bounds[i];
+      if (!b || b.x > box.x + box.w + m || b.x + b.w < box.x - m || b.y > box.y + box.h + m || b.y + b.h < box.y - m) return;
+      if (o.shape) {
+        const ct = shapeCentroid(o.shape);
+        const gap = Math.min(...edges.map((e) => polygonDistance(o.shape!.pts, e))) - o.shape.r;
+        const inside = sdf(ct.x, ct.y) < 0;
+        if (inside && gap > EPS) add({ kind: 'outsideBoard', severity: 'error', at: ct, nets: netList(netOf(i)) }, [o.key, c.id], [o.itemId, c.id]);
+        else if (inside || gap < rules.edgeClearance - EPS) {
+          add({ kind: 'edgeClearance', severity: 'error', at: nearestOutlinePoint(ct, poly), nets: netList(netOf(i)), actual: inside ? 0 : Math.max(0, gap), required: rules.edgeClearance }, [o.key, c.id], [o.itemId, c.id]);
+        }
+      } else if (o.fill) {
+        const ring = o.fill[0];
+        const gap = Math.min(...ring.map((p) => Math.abs(sdf(p.x, p.y))));
+        const into = ring.some((p) => sdf(p.x, p.y) < -FILL_EPS);
+        if (into || gap < rules.edgeClearance - FILL_EPS) {
+          add({ kind: 'edgeClearance', severity: 'error', at: nearestOutlinePoint(ring[0], poly), nets: netList(o.net), actual: into ? 0 : Math.max(0, gap), required: rules.edgeClearance }, [o.key, c.id], [o.itemId, c.id]);
+        }
+      }
+    });
+  }
 
   function customEdgeChecks(poly: Pt[]) {
     const edges = poly.map((p, i) => [poly[(i + poly.length - 1) % poly.length], p]);
@@ -208,6 +256,8 @@ export function runDrc(doc: Doc, opts: { zoneFills?: ZoneFills; rules?: DesignRu
     add({ kind: 'courtyardOverlap', severity: 'warning', at: { x: (x1 + x2) / 2, y: (y1 + y2) / 2 } }, [a.id, b.id], [a.id, b.id]);
   });
 
+  silkChecks(doc, rules, add, footprints);
+
   // dangling tracks and vias
   const hasPad = new Set<number>();
   objects.forEach((o, i) => o.kind === 'pad' && hasPad.add(conn.island[i]));
@@ -217,6 +267,99 @@ export function runDrc(doc: Doc, opts: { zoneFills?: ZoneFills; rules?: DesignRu
   });
 
   return out;
+}
+
+// ---- silkscreen ----------------------------------------------------------------------------------
+
+/** Centre line pieces of a silkscreen primitive as copper-like shapes (stroke radius). */
+function primStrokes(p: Prim): { shape: CopperShape; width?: number }[] {
+  const out: { shape: CopperShape; width?: number }[] = [];
+  const poly = (pts: Pt[], r: number, width?: number) => {
+    if (pts.length === 1) out.push({ shape: { pts, r }, width });
+    for (let i = 1; i < pts.length; i++) out.push({ shape: { pts: [pts[i - 1], pts[i]], r }, width });
+  };
+  const ring = (c: Pt, r: number, a0: number, sweep: number) => {
+    const n = Math.max(4, Math.ceil((Math.abs(sweep) / (2 * Math.PI)) * 32));
+    return Array.from({ length: n + 1 }, (_, i) => ({ x: c.x + r * Math.cos(a0 + (sweep * i) / n), y: c.y + r * Math.sin(a0 + (sweep * i) / n) }));
+  };
+  switch (p.kind) {
+    case 'path':
+      poly(p.closed && p.pts.length > 2 ? [...p.pts, p.pts[0]] : p.pts, p.width / 2, p.width);
+      break;
+    case 'arc': {
+      const r = Math.hypot(p.a.x - p.c.x, p.a.y - p.c.y);
+      const a0 = Math.atan2(p.a.y - p.c.y, p.a.x - p.c.x);
+      const a1 = Math.atan2(p.b.y - p.c.y, p.b.x - p.c.x);
+      // y down: clockwise on screen is an increasing angle
+      let sweep = p.cw ? a1 - a0 : a0 - a1;
+      sweep = ((sweep % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+      poly(ring(p.c, r, a0, p.cw ? sweep : -sweep), p.width / 2, p.width);
+      break;
+    }
+    case 'circle':
+      poly(ring(p.c, p.r, 0, 2 * Math.PI), p.width / 2, p.width);
+      break;
+    case 'region':
+      poly([...p.outer, p.outer[0]], 0);
+      break;
+    case 'flash':
+      if (p.shape.kind === 'circle') out.push({ shape: { pts: [p.shape.c], r: p.shape.d / 2 } });
+      break;
+  }
+  return out;
+}
+
+/** mask opening around pads the silkscreen has to keep off */
+const MASK_EXPANSION = mm(0.05);
+
+/** Silkscreen on pads, too thin, too small, overlapping designators, outside the board. */
+function silkChecks(doc: Doc, rules: DesignRules, add: (v: Omit<DrcViolation, 'id' | 'items'>, keys: string[], items: string[]) => void, footprints: FootprintItem[]): void {
+  const minWidth = rules.minSilkWidth ?? DEFAULT_MIN_SILK_WIDTH;
+  const minText = rules.minSilkText ?? DEFAULT_MIN_SILK_TEXT;
+  const stack = copperStack(doc);
+  const sdf = outlineSdf(doc);
+  for (const side of ['top', 'bottom'] as const) {
+    const pads = footprints.flatMap((fp) =>
+      fp.footprint.pads.flatMap((pad, i) => {
+        if (!pad.npth && !padSides(fp, pad, stack).includes(side)) return [];
+        const s = padShapeWorld(fp, pad);
+        const shape = { pts: s.pts, r: s.r + MASK_EXPANSION };
+        return [{ key: `${fp.id}:${i}`, fp: fp.id, shape, b: copperShapeBounds(shape) }];
+      }),
+    );
+    const sources = silkSources(doc, side);
+    for (const src of sources) {
+      const strokes = src.prims.flatMap(primStrokes);
+      const key = src.kind === 'label' ? `${src.id}:${src.label!.kind}` : src.id;
+      // on pads: one finding per item and footprint
+      const hitFps = new Set<string>();
+      for (const st of strokes) {
+        const b = copperShapeBounds(st.shape);
+        for (const p of pads) {
+          if (hitFps.has(p.fp) || p.b.x > b.x + b.w || p.b.x + p.b.w < b.x || p.b.y > b.y + b.h || p.b.y + p.b.h < b.y) continue;
+          if (shapeGap(st.shape, p.shape) >= -EPS) continue;
+          hitFps.add(p.fp);
+          add({ kind: 'silkOverPad', severity: 'warning', at: gapMidpoint(st.shape, p.shape) }, [`silk:${key}`, p.key], [src.id, p.fp]);
+        }
+      }
+      const thin = strokes.find((st) => st.width !== undefined && st.width < minWidth - EPS);
+      if (thin) add({ kind: 'silkWidth', severity: 'warning', at: shapeCentroid(thin.shape), actual: thin.width, required: minWidth }, [`silkw:${key}`], [src.id]);
+      const height = src.label?.size ?? src.textHeight;
+      if (height !== undefined && height < minText - EPS) add({ kind: 'silkTextSize', severity: 'warning', at: src.label?.at ?? shapeCentroid(strokes[0].shape), actual: height, required: minText }, [`silkt:${key}`], [src.id]);
+      const out = strokes.flatMap((st) => st.shape.pts).find((p) => sdf(p.x, p.y) > EPS);
+      if (out) add({ kind: 'silkOutsideBoard', severity: 'warning', at: out }, [`silko:${key}`], [src.id]);
+    }
+    // designators and values on top of each other
+    const labels = sources.filter((s) => s.label).map((s) => s.label!);
+    for (let i = 0; i < labels.length; i++) {
+      for (let j = i + 1; j < labels.length; j++) {
+        const a = labels[i];
+        const b = labels[j];
+        if (penetration(a.corners, b.corners) <= EPS) continue;
+        add({ kind: 'silkOverlap', severity: 'warning', at: { x: (a.at.x + b.at.x) / 2, y: (a.at.y + b.at.y) / 2 } }, [`${a.fp.id}:${a.kind}`, `${b.fp.id}:${b.kind}`], [a.fp.id, b.fp.id]);
+      }
+    }
+  }
 }
 
 function netList(...nets: (string | undefined)[]): string[] | undefined {

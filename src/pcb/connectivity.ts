@@ -2,9 +2,10 @@
 // the nets that result from it, the ratsnest of missing connections and the
 // net under a point. Pads define nets; tracks, vias and zones only inherit.
 
-import type { CopperSide, Doc, FootprintItem } from '../model/types.ts';
+import type { CuLayer, Doc, FootprintItem } from '../model/types.ts';
 import type { Pt, Rect } from '../geometry/geom.ts';
-import { copperShapeBounds, copperSideOfLayer, padShapeWorld, padSides, pointGap, shapeGap, trackShape, viaShape, type CopperShape } from './geometry.ts';
+import { copperShapeBounds, padShapeWorld, padSides, pointGap, shapeGap, trackShape, viaShape, type CopperShape } from './geometry.ts';
+import { copperStack, cuLayerOf, viaLayers } from './stack.ts';
 import { gapMidpoint, indexPolygon, pointInPoly, polyGap, rectsOverlap, shapeCentroid, shapeTouchesPoly, sweepPairs, type PolyIndex } from './spatial.ts';
 
 /** zone id -> MultiPolygon (polygons of [outerRing, ...holeRings]) */
@@ -20,7 +21,8 @@ export interface CopperObject {
   padIndex?: number;
   /** undefined for zones (use fill polygons) */
   shape?: CopperShape;
-  sides: CopperSide[];
+  /** copper layers the object exists on */
+  sides: CuLayer[];
   /** declared net: pad -> footprint.nets[pad.num], track/via/zone -> item.net */
   net?: string;
   /** zones: one fill polygon, [outerRing, ...holeRings]; a zone without fill has none */
@@ -29,25 +31,26 @@ export interface CopperObject {
 
 export function copperObjects(doc: Doc, zoneFills?: ZoneFills): CopperObject[] {
   const out: CopperObject[] = [];
+  const stack = copperStack(doc);
   for (const it of doc.items) {
     switch (it.kind) {
       case 'footprint':
         it.footprint.pads.forEach((pad, i) => {
-          const sides = padSides(it, pad);
+          const sides = padSides(it, pad, stack);
           if (!sides.length || pad.w <= 0 || pad.h <= 0) return;
           out.push({ key: `${it.id}:${i}`, kind: 'pad', itemId: it.id, padIndex: i, shape: padShapeWorld(it, pad), sides, net: it.nets[pad.num] || undefined });
         });
         break;
       case 'track': {
-        const side = copperSideOfLayer(doc, it.layer);
+        const side = cuLayerOf(doc, it.layer);
         if (side) out.push({ key: it.id, kind: 'track', itemId: it.id, shape: trackShape(it), sides: [side], net: it.net || undefined });
         break;
       }
       case 'via':
-        out.push({ key: it.id, kind: 'via', itemId: it.id, shape: viaShape(it), sides: ['top', 'bottom'], net: it.net || undefined });
+        out.push({ key: it.id, kind: 'via', itemId: it.id, shape: viaShape(it), sides: viaLayers(it, stack), net: it.net || undefined });
         break;
       case 'zone': {
-        const side = copperSideOfLayer(doc, it.layer);
+        const side = cuLayerOf(doc, it.layer);
         if (!side) break;
         const polys = (zoneFills?.get(it.id) ?? []).filter((p) => p.length && p[0].length >= 3);
         const base = { kind: 'zone' as const, itemId: it.id, sides: [side], net: it.net || undefined };
@@ -263,7 +266,7 @@ export function unroutedNets(doc: Doc, conn: PcbConnectivity = computePcbConnect
 const PICK_ORDER = { pad: 0, via: 1, track: 2, zone: 3 } as const;
 
 /** Net of the copper under a point: pads first, then vias, tracks and zone fills (topmost first). */
-export function netAt(doc: Doc, p: Pt, side?: CopperSide, conn: PcbConnectivity = computePcbConnectivity(doc)): string | undefined {
+export function netAt(doc: Doc, p: Pt, side?: CuLayer, conn: PcbConnectivity = computePcbConnectivity(doc)): string | undefined {
   let best: { rank: number; net: string } | undefined;
   for (let i = conn.objects.length - 1; i >= 0; i--) {
     const o = conn.objects[i];

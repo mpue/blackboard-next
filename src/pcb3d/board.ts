@@ -7,7 +7,7 @@ import * as THREE from 'three';
 import type { Doc } from '../model/types.ts';
 import { footprintToWorld } from '../pcb/geometry.ts';
 import { mm, toMm } from '../pcb/units.ts';
-import { boardSdf, customOutline } from '../pcb/outline.ts';
+import { boardSdf, customOutline, cutoutPolygon, cutoutsOf } from '../pcb/outline.ts';
 import { BOARD_THICKNESS } from './models.ts';
 
 export const SOLDER_MASK = '#145c34';
@@ -87,6 +87,12 @@ export function boardShape(doc: Doc): THREE.Shape {
     const p = new THREE.Path();
     p.absarc(h.x, h.y, h.r, 0, Math.PI * 2, true);
     s.holes.push(p);
+  }
+  // cut-outs and slots (in 3D y points up: the winding flips)
+  for (const c of cutoutsOf(doc)) {
+    const pts = cutoutPolygon(c);
+    if (pts.length < 3) continue;
+    s.holes.push(new THREE.Path(pts.map((p) => new THREE.Vector2(toMm(p.x), -toMm(p.y)))));
   }
   return s;
 }

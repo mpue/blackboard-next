@@ -19,6 +19,8 @@ import { buildBenchDemo } from '../spice/benchDemo.ts';
 import { setLiveMode, setLiveValues } from '../store/live.ts';
 import { mm, toMm } from '../pcb/units.ts';
 import { DesignRulesDialog } from './DesignRulesDialog.tsx';
+import { SilkDialog } from './SilkDialog.tsx';
+import { OutlineDialog } from './OutlineDialog.tsx';
 import { SOURCE_URL } from '../source.ts';
 
 // the cloud dialog (accounts) and the footprint editor are only loaded when opened
@@ -88,6 +90,10 @@ export function Dialogs() {
       return <SymbolDialog onClose={close} />;
     case 'pcbRules':
       return <DesignRulesDialog onClose={close} />;
+    case 'silk':
+      return <SilkDialog onClose={close} />;
+    case 'outline':
+      return <OutlineDialog onClose={close} />;
     case 'footprintEditor':
       return <FootprintEditorHost itemId={dialog.itemId} def={dialog.def} onClose={close} />;
     case 'partEditor':

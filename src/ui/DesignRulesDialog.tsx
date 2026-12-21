@@ -1,12 +1,17 @@
 import { useState } from 'react';
 import type { DesignRules } from '../model/types.ts';
-import { activeDoc, updatePcbSettings, useStore } from '../store/store.ts';
+import { activeDoc, toast, updatePcbSettings, useStore } from '../store/store.ts';
 import { useT, type I18nKey } from '../i18n/i18n.ts';
 import { defaultRules } from '../pcb/defaults.ts';
 import { mm, toMm } from '../pcb/units.ts';
+import { COPPER_LAYER_COUNTS, innerColor } from '../pcb/stack.ts';
+import { DEFAULT_MIN_SILK_TEXT, DEFAULT_MIN_SILK_WIDTH } from '../pcb/silk.ts';
 import { Button, Dialog, Field, NumberInput, Select } from './primitives.tsx';
 
 type LengthRule = Exclude<keyof DesignRules, 'copperLayers'>;
+
+/** optional rules and their defaults */
+const DEFAULTS: Partial<Record<LengthRule, number>> = { minSilkWidth: DEFAULT_MIN_SILK_WIDTH, minSilkText: DEFAULT_MIN_SILK_TEXT };
 
 const FIELDS: { key: LengthRule; label: I18nKey; min: number }[] = [
   { key: 'clearance', label: 'rules.clearance', min: 0.05 },
@@ -18,6 +23,8 @@ const FIELDS: { key: LengthRule; label: I18nKey; min: number }[] = [
   { key: 'minDrill', label: 'rules.minDrill', min: 0.1 },
   { key: 'minAnnularRing', label: 'rules.minAnnularRing', min: 0.05 },
   { key: 'edgeClearance', label: 'rules.edgeClearance', min: 0 },
+  { key: 'minSilkWidth', label: 'rules.minSilkWidth', min: 0.05 },
+  { key: 'minSilkText', label: 'rules.minSilkText', min: 0.3 },
 ];
 
 /** Home etching needs wide tracks and gaps (toner transfer, hand drilling). */
@@ -52,7 +59,11 @@ export function DesignRulesDialog({ onClose }: { onClose: () => void }) {
           <Button
             variant="primary"
             onClick={() => {
-              updatePcbSettings({ rules });
+              const blocked = updatePcbSettings({ rules });
+              if (blocked.length) {
+                toast(blocked.map((b) => t('rules.layerBlocked', { layer: b.name, count: b.items })).join(' · '), 'error');
+                return;
+              }
               onClose();
             }}
           >
@@ -71,19 +82,44 @@ export function DesignRulesDialog({ onClose }: { onClose: () => void }) {
         <Field label={t('rules.copperLayers')}>
           <Select
             value={rules.copperLayers}
-            options={[
-              { value: 2, label: t('rules.doubleSided') },
-              { value: 1, label: t('rules.singleSided') },
-            ]}
-            onChange={(v) => set({ copperLayers: Number(v) === 1 ? 1 : 2 })}
+            options={COPPER_LAYER_COUNTS.map((n) => ({ value: n, label: n === 1 ? t('rules.singleSided') : n === 2 ? t('rules.doubleSided') : t('rules.multiLayer', { n }) }))}
+            onChange={(v) => set({ copperLayers: Number(v) })}
           />
         </Field>
+        {rules.copperLayers > 2 && <StackPreview count={rules.copperLayers} />}
         {FIELDS.map((f) => (
           <Field key={f.key} label={t(f.label)} wide>
-            <NumberInput value={parseFloat(toMm(rules[f.key]).toFixed(3))} min={f.min} step={0.05} onCommit={(v) => set({ [f.key]: mm(v) })} suffix="mm" />
+            <NumberInput value={parseFloat(toMm(rules[f.key] ?? DEFAULTS[f.key] ?? 0).toFixed(3))} min={f.min} step={0.05} onCommit={(v) => set({ [f.key]: mm(v) })} suffix="mm" />
           </Field>
         ))}
       </div>
     </Dialog>
+  );
+}
+
+/** Cross section of the copper stack: outer layers, inner layers and the cores in between. */
+function StackPreview({ count }: { count: number }) {
+  const t = useT();
+  const doc = useStore((s) => activeDoc(s)?.doc);
+  const color = (role: string, fallback: string) => doc?.layers.find((l) => l.role === role)?.color ?? fallback;
+  const rows = [
+    { name: 'Top', color: color('top-copper', '#d6453d') },
+    ...Array.from({ length: count - 2 }, (_, i) => ({ name: doc?.layers.find((l) => l.role === 'inner-copper' && l.inner === i + 1)?.name ?? `In${i + 1}`, color: innerColor(i + 1) })),
+    { name: 'Bottom', color: color('bottom-copper', '#3d7fd6') },
+  ];
+  return (
+    <div className="ml-auto grid w-full max-w-[260px] gap-px rounded-md bg-panel-2 p-2 text-[11px]" aria-label={t('rules.stack')}>
+      {rows.map((r, i) => (
+        <div key={i} className="grid gap-px">
+          <div className="flex items-center gap-2">
+            <span className="h-1.5 flex-1 rounded-sm" style={{ background: r.color }} />
+            <span className="w-16 text-right tabular-nums text-muted">
+              L{i + 1} {r.name}
+            </span>
+          </div>
+          {i < rows.length - 1 && <div className="mr-[4.5rem] h-2 rounded-sm bg-[#b5a46a]/40" title={t(i % 2 === 0 ? 'rules.prepreg' : 'rules.core')} />}
+        </div>
+      ))}
+    </div>
   );
 }

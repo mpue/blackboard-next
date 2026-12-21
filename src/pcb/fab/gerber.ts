@@ -5,8 +5,9 @@
 import type { Doc } from '../../model/types.ts';
 import { rotatePt, type Pt } from '../../geometry/geom.ts';
 import { mm, toMm } from '../units.ts';
-import { copperPrims, edgePrims, maskPrims, pastePrims, silkPrims, type PadGeom, type Prim } from './layers.ts';
+import { clippedSilkPrims, copperPrims, edgePrims, maskPrims, pastePrims, type PadGeom, type Prim } from './layers.ts';
 import { GENERATOR, safeProjectName, type FabFile, type Ring, type ZoneFills } from './types.ts';
+import { copperStack, isInner } from '../stack.ts';
 
 export interface GerberOptions {
   zoneFills?: ZoneFills;
@@ -150,6 +151,7 @@ export function writeGerber(height: number, fileAttributes: string[], prims: Pri
   };
 
   for (const p of prims) {
+    if (p.kind !== 'region') setDark(!p.clear);
     switch (p.kind) {
       case 'flash':
         use(padAperture(p.shape), p.fn);
@@ -184,12 +186,12 @@ export function writeGerber(height: number, fileAttributes: string[], prims: Pri
         break;
       }
       case 'region':
-        setDark(true);
+        setDark(!p.clear);
         region(p.outer, p.fn);
         if (p.holes.length) {
-          setDark(false);
+          setDark(!!p.clear);
           for (const h of p.holes) region(h, p.fn);
-          setDark(true);
+          setDark(!p.clear);
         }
         break;
     }
@@ -235,15 +237,20 @@ export function gerberFiles(doc: Doc, opts: GerberOptions = {}): FabFile[] {
   // stencils are only needed for sides with SMD pads
   const pasteTop = pastePrims(doc, 'top');
   const pasteBottom = pastePrims(doc, 'bottom');
+  const stack = copperStack(doc);
+  const n = Math.max(2, stack.length);
+  // inner layers: KiCad names (In1_Cu.g2 …), L2 … L(n-1)
+  const inner = stack.filter(isInner).map((cu, i) => file(`In${i + 1}_Cu.g${i + 2}`, `Copper,L${i + 2},Inr`, 'Positive', copperPrims(doc, cu, opts.zoneFills)));
   return [
     file('F_Cu.gtl', 'Copper,L1,Top', 'Positive', copperPrims(doc, 'top', opts.zoneFills)),
-    file('B_Cu.gbl', 'Copper,L2,Bot', 'Positive', copperPrims(doc, 'bottom', opts.zoneFills)),
+    ...inner,
+    file('B_Cu.gbl', `Copper,L${n},Bot`, 'Positive', copperPrims(doc, 'bottom', opts.zoneFills)),
     file('F_Mask.gts', 'Soldermask,Top', 'Negative', maskPrims(doc, 'top', e)),
     file('B_Mask.gbs', 'Soldermask,Bot', 'Negative', maskPrims(doc, 'bottom', e)),
     ...(pasteTop.length ? [file('F_Paste.gtp', 'Paste,Top', 'Positive', pasteTop)] : []),
     ...(pasteBottom.length ? [file('B_Paste.gbp', 'Paste,Bot', 'Positive', pasteBottom)] : []),
-    file('F_Silkscreen.gto', 'Legend,Top', 'Positive', silkPrims(doc, 'top')),
-    file('B_Silkscreen.gbo', 'Legend,Bot', 'Positive', silkPrims(doc, 'bottom')),
+    file('F_Silkscreen.gto', 'Legend,Top', 'Positive', clippedSilkPrims(doc, 'top', e)),
+    file('B_Silkscreen.gbo', 'Legend,Bot', 'Positive', clippedSilkPrims(doc, 'bottom', e)),
     file('Edge_Cuts.gm1', 'Profile,NP', 'Positive', edgePrims(doc)),
   ];
 }

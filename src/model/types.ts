@@ -196,6 +196,11 @@ export interface SymbolItem extends ItemBase, Omit<SymbolDef, 'name' | 'value'> 
 // board stays self contained. Angles are degrees, clockwise (y points down).
 
 export type CopperSide = 'top' | 'bottom';
+/**
+ * A copper layer of the stack: the outer sides and the inner layers 'in1',
+ * 'in2' … numbered from the top. Footprints only sit on the outer sides.
+ */
+export type CuLayer = CopperSide | `in${number}`;
 export type PadShape = 'circle' | 'rect' | 'oval' | 'roundrect';
 
 export interface PadDef {
@@ -246,6 +251,21 @@ export interface FootprintDef {
   tags?: string[];
 }
 
+/** A text of a footprint on the silkscreen: its designator or its value. */
+export interface SilkLabel {
+  /** centre relative to the footprint origin (unrotated footprint coordinates) */
+  x?: number;
+  y?: number;
+  /** cap height; default PcbSettings.silk.textSize or 1 mm */
+  size?: number;
+  /** stroke width; default PcbSettings.silk.textWidth or 15 % of the size */
+  width?: number;
+  /** angle relative to the footprint, degrees clockwise */
+  rotation?: number;
+  /** designators are shown unless false, values only when true (or PcbSettings.silk.showValues) */
+  visible?: boolean;
+}
+
 export interface FootprintItem extends ItemBase {
   kind: 'footprint';
   /** origin in world coordinates */
@@ -260,8 +280,12 @@ export interface FootprintItem extends ItemBase {
   footprint: FootprintDef;
   /** pad number -> net name */
   nets: Record<string, string>;
-  /** designator position relative to the origin (unrotated); default footprint.refPos */
+  /** designator position relative to the origin (unrotated); default footprint.refPos (older files; refLabel wins) */
   refOffset?: { x: number; y: number };
+  /** designator on the silkscreen */
+  refLabel?: SilkLabel;
+  /** value on the silkscreen */
+  valueLabel?: SilkLabel;
 }
 
 export interface TrackItem extends ItemBase {
@@ -282,6 +306,12 @@ export interface ViaItem extends ItemBase {
   diameter: number;
   drill: number;
   net?: string;
+  /**
+   * Blind and buried vias: the copper layers the via connects (it exists on
+   * these and every layer between). Without them the via goes through the board.
+   */
+  from?: CuLayer;
+  to?: CuLayer;
 }
 
 export interface ZoneItem extends ItemBase {
@@ -296,13 +326,24 @@ export interface ZoneItem extends ItemBase {
   priority?: number;
 }
 
-export type PcbItem = FootprintItem | TrackItem | ViaItem | ZoneItem;
+/**
+ * Something milled out of the board (on the board outline layer): a polygon
+ * (`points`, closed implicitly) or, with a `width`, a slot along the centre
+ * line points[0]–points[1] with round ends (one point: a round cut-out).
+ */
+export interface CutoutItem extends ItemBase {
+  kind: 'cutout';
+  points: { x: number; y: number }[];
+  width?: number;
+}
+
+export type PcbItem = FootprintItem | TrackItem | ViaItem | ZoneItem | CutoutItem;
 
 export type Item = LineItem | BoxItem | EllipseItem | TextItem | ResistorItem | DiodeItem | PartItem | SymbolItem | PcbItem;
 export type ItemKind = Item['kind'];
 export type TwoPointItem = LineItem | ResistorItem | DiodeItem | TrackItem;
 
-export type LayerRole = 'top-copper' | 'bottom-copper' | 'top-silk' | 'bottom-silk' | 'outline';
+export type LayerRole = 'top-copper' | 'inner-copper' | 'bottom-copper' | 'top-silk' | 'bottom-silk' | 'outline';
 
 export interface Layer {
   id: string;
@@ -313,6 +354,8 @@ export interface Layer {
   color: string;
   /** physical meaning on PCBs */
   role?: LayerRole;
+  /** inner copper layers: 1 for the first layer below the top */
+  inner?: number;
 }
 
 export interface DesignRules {
@@ -328,18 +371,45 @@ export interface DesignRules {
   minAnnularRing: number;
   /** copper to board edge */
   edgeClearance: number;
-  /** single sided boards (home etching) only use the bottom copper */
-  copperLayers: 1 | 2;
+  /** silkscreen lines and text strokes; default 0.15 mm */
+  minSilkWidth?: number;
+  /** silkscreen text cap height; default 0.8 mm */
+  minSilkText?: number;
+  /**
+   * Copper layers: 1 (single sided, home etching: only the bottom copper is
+   * used), 2, or an even number up to MAX_COPPER_LAYERS with inner layers.
+   */
+  copperLayers: number;
+}
+
+/** Silkscreen (component legend) defaults of a board. */
+export interface SilkSettings {
+  /** cap height of designators and values, default 1 mm */
+  textSize?: number;
+  /** their stroke width, default 15 % of the text size */
+  textWidth?: number;
+  /** show the values of all footprints (unless switched off per footprint) */
+  showValues?: boolean;
+  /** Gerber: no silkscreen on the solder mask openings of pads (default true) */
+  clipPads?: boolean;
+}
+
+export interface OutlineVertex {
+  x: number;
+  y: number;
+  /** rounded corner (fillet) radius */
+  r?: number;
 }
 
 export interface PcbSettings {
   rules: DesignRules;
+  silk?: SilkSettings;
   /** file name of the schematic the board was created from */
   schematic?: string;
   /** rounded board corners */
   cornerRadius?: number;
-  /** free board outline (closed polygon); the rectangle when absent */
-  outline?: { x: number; y: number }[];
+  /** free board outline (closed polygon, `r`: corner radius at a vertex); the rectangle when absent */
+  outline?: OutlineVertex[];
 }
 
 export interface Doc {
@@ -356,6 +426,12 @@ export interface Doc {
   pcb?: PcbSettings;
 }
 
+export const MAX_COPPER_LAYERS = 16;
+
+export function isCopperRole(role: LayerRole | undefined): boolean {
+  return role === 'top-copper' || role === 'inner-copper' || role === 'bottom-copper';
+}
+
 export function isBoardLayer(l: Layer): boolean {
   return l.role === 'outline' || l.name.toLowerCase() === 'board';
 }
@@ -370,5 +446,5 @@ export function isSchematicDoc(doc: Doc): boolean {
 }
 
 export function isPcbItem(i: Item): i is PcbItem {
-  return i.kind === 'footprint' || i.kind === 'track' || i.kind === 'via' || i.kind === 'zone';
+  return i.kind === 'footprint' || i.kind === 'track' || i.kind === 'via' || i.kind === 'zone' || i.kind === 'cutout';
 }

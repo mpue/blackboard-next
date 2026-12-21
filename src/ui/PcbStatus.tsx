@@ -4,6 +4,7 @@ import { activeDoc, setCurrentLayer, setView, updateSettings, useStore } from '.
 import type { RatsLine } from '../pcb/connectivity.ts';
 import { useT } from '../i18n/i18n.ts';
 import { cancelAutoroute, useAutoroute } from '../editor/autorouteAction.ts';
+import { copperStack, cuOfLayer } from '../pcb/stack.ts';
 
 /** Figures the canvas derives from the board: the ratsnest and the airwire shown last. */
 export const usePcbStats = create<{ unrouted: number; rats: RatsLine[]; focus?: number }>()(() => ({ unrouted: 0, rats: [] }));
@@ -35,7 +36,7 @@ export function PcbStatus() {
   const unrouted = usePcbStats((s) => s.unrouted);
   const routing = useAutoroute();
   if (!ds) return null;
-  const copper = ds.doc.layers.filter((l) => l.role === 'top-copper' || l.role === 'bottom-copper');
+  const copper = copperStack(ds.doc).flatMap((cu) => ds.doc.layers.filter((l) => cuOfLayer(l) === cu));
   const current = copper.find((l) => l.id === ds.currentLayer);
   return (
     <>

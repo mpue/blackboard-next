@@ -73,22 +73,40 @@ admin rights are needed: the simulation runs **NGSpice compiled to WebAssembly**
 - Footprint editor: pads of all shapes, pad arrays (row, DIP, zig-zag, QFP, BGA),
   silkscreen, auto courtyard, validation; own footprints are kept in the browser and
   can replace the footprint of placed parts
-- Two copper layers (or single sided for home etching), silkscreen top/bottom, board
-  outline with rounded corners or drawn freely (Shift+O), fit to parts, corner
-  mounting holes
+- **Multilayer**: 1, 2, 4, 6 … 16 copper layers (*PCB → Design rules*, with a cross
+  section of the stack); inner layers carry tracks and planes (a GND plane on In1 connects
+  every plated GND pad with thermal reliefs), PageUp/PageDown switch the copper layer.
+  Through, **blind and buried vias** (type and first/last layer in the properties); layers
+  that still carry items are not removed
+- **Silkscreen**: designators and values are separate labels per part, drawn in the same
+  stroke font the Gerber files use; drag them on the board, set height, stroke and angle
+  per part or for all (*PCB → Silkscreen*), print values or not. Silkscreen is clipped at
+  the solder mask openings (clear polarity in the Gerber file, also in the realistic view)
+- **Board shape**: outline with rounded corners or drawn freely (Shift+O); with the
+  outline tool the corners are dragged, middle marks add corners, Shift+click deletes;
+  *PCB → Board outline* edits the corners in mm with a fillet radius each. Cut-outs
+  (Shift+C), milled slots and round cut-outs (Shift+S), and cutting the board along a line
+  (Shift+X, the third click picks the piece that stays). Copper pours, DRC, autorouter,
+  Gerber Edge_Cuts (exact arcs) and the 3D view follow the shape; fit to parts, mounting
+  holes in every corner of any outline
 - Interactive routing (W): 45°/90° postures (`/` flips the bend), `V` switches the layer
-  and sets a via, tracks snap to pads and never end on copper of another net; tracks
-  stay attached when footprints are moved, rotated or flipped to the other side
+  and sets a via (again: the next layer), Shift+V sets a blind/buried via, tracks snap to
+  pads and never end on copper of another net; tracks stay attached when footprints are
+  moved, rotated or flipped to the other side
 - Copper zones (Z) with clearance, thermal reliefs, priorities and dead copper removal
-- Autorouter (Shift+A): two layer maze router with rip-up & reroute, runs in the
-  background; unroute all or single nets, select connected tracks (U)
+- Autorouter (Shift+A): maze router over every copper layer (preferred directions
+  alternate per layer) with rip-up & reroute, runs in the background; unroute all or
+  single nets, select connected tracks (U)
 - Ratsnest, net highlighting (K), cross probing between schematic and PCB
-- Design rule check (Shift+D): clearance, shorts, unrouted nets, track width, drill,
-  annular ring, board edge, overlapping parts — with markers on the board
+- Design rule check (Shift+D): clearance per copper layer, shorts, unrouted nets, track
+  width, drill, annular ring, board edge and cut-outs, overlapping parts, via layers,
+  silkscreen on pads, too thin or too small, overlapping labels, outside the board — with
+  markers on the board
 - Design rules with presets for PCB manufacturers and for home etching
-- Fabrication output: Gerber X2 (copper, mask, paste, silkscreen, edge cuts), Excellon
-  drill files, pick & place (part centres), BOM — one zip ready for upload; 1:1
-  artwork for toner transfer / UV exposure
+- Fabrication output: Gerber X2 (copper incl. inner layers `In1_Cu.g2` …, mask, paste,
+  silkscreen, edge cuts), Excellon drill files (plated, non plated, one per blind/buried
+  layer pair), pick & place (part centres), BOM, a README with the layer stack — one zip
+  ready for upload; 1:1 artwork for toner transfer / UV exposure
 - Layer colour view, realistic view (solder mask, HASL pads, silkscreen) and a 3D view
   (key 3) with component bodies
 - **KiCad**: import `.kicad_mod` footprints (KiCad 5–8, several files at once, e.g. a

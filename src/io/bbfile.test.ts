@@ -150,4 +150,22 @@ describe('legacy .bb archives', () => {
     expect(legacy.type).toBe('BLANK');
     expect(legacy.items.map((i) => i.kind)).toEqual(['text', 'line']);
   });
+
+  it('keeps the inner layers and blind vias of multilayer boards', async () => {
+    const { createPcbDoc } = await import('../pcb/defaults.ts');
+    const { layersForCount, copperStack, layerIdOf } = await import('../pcb/stack.ts');
+    const { fetchBytes } = await import('./bbfile.ts');
+    const base = createPcbDoc(400, 300);
+    const doc = { ...base, layers: layersForCount(base, 6).layers, pcb: { ...base.pcb!, rules: { ...base.pcb!.rules, copperLayers: 6 } } };
+    doc.items.push(
+      { id: 'tr', kind: 'track', layer: layerIdOf(doc, 'in3')!, x1: 32, y1: 48, x2: 100, y2: 48, width: 2, net: 'GND' },
+      { id: 'v1', kind: 'via', layer: layerIdOf(doc, 'top')!, x: 100, y: 48, diameter: 5, drill: 2.5, net: 'GND', from: 'in2', to: 'in3' },
+    );
+    const again = readBoardArchive(await writeBoardArchive(doc, 'board.bb', fetchBytes), 'board.bb', noLibrary).doc;
+    expect(copperStack(again)).toEqual(['top', 'in1', 'in2', 'in3', 'in4', 'bottom']);
+    expect(again.layers.map((l) => [l.name, l.role, l.inner])).toEqual(doc.layers.map((l) => [l.name, l.role, l.inner]));
+    expect(again.items[0].layer).toBe(layerIdOf(again, 'in3'));
+    expect(again.items[1]).toMatchObject({ kind: 'via', from: 'in2', to: 'in3' });
+    expect(again.pcb?.rules.copperLayers).toBe(6);
+  });
 });

@@ -1,13 +1,15 @@
 // Content of the physical layers as plain primitives in board units and document
 // orientation (y down). The Gerber and SVG writers only serialise them.
 
-import type { BoxItem, CopperSide, Doc, EllipseItem, FootprintGraphic, FootprintItem, Item, Layer, LineItem, PadDef, TextItem } from '../../model/types.ts';
+import type { BoxItem, CopperSide, CuLayer, Doc, EllipseItem, FootprintGraphic, FootprintItem, Item, Layer, LineItem, PadDef, TextItem } from '../../model/types.ts';
 import { isBoardLayer } from '../../model/types.ts';
 import type { Pt } from '../../geometry/geom.ts';
-import { copperSideOfLayer, footprintToWorld, padSides, padWorldRotation } from '../geometry.ts';
+import { footprintToWorld, padSides, padWorldRotation } from '../geometry.ts';
+import { copperStack, cuLayerOf, viaLayers } from '../stack.ts';
 import { mm } from '../units.ts';
 import { strokeText } from './strokeFont.ts';
-import { customOutline } from '../outline.ts';
+import { DEFAULT_MIN_SILK_WIDTH, labelSegments, placedLabels, type PlacedLabel } from '../silk.ts';
+import { cutoutElements, cutoutsOf, outlineElements, outlineVertices, type OutlineEl } from '../outline.ts';
 import type { PolygonWithHoles, Ring, Segment, ZoneFills } from './types.ts';
 
 /** Flashed pad shape; `rot` in degrees clockwise. */
@@ -16,17 +18,20 @@ export type PadGeom =
   | { kind: 'rect' | 'oval'; c: Pt; w: number; h: number; rot: number }
   | { kind: 'roundrect'; c: Pt; w: number; h: number; r: number; rot: number };
 
-/** `fn` is the Gerber X2 aperture function. Arcs: `cw` = clockwise as seen on screen. */
-export type Prim =
+/**
+ * `fn` is the Gerber X2 aperture function, `clear` erases what was drawn
+ * before (clear polarity). Arcs: `cw` = clockwise as seen on screen.
+ */
+export type Prim = (
   | { kind: 'flash'; shape: PadGeom; fn?: string }
   | { kind: 'path'; width: number; pts: Pt[]; closed?: boolean; fn?: string }
   | { kind: 'arc'; width: number; c: Pt; a: Pt; b: Pt; cw: boolean; fn?: string }
   | { kind: 'circle'; width: number; c: Pt; r: number; fn?: string }
-  | { kind: 'region'; outer: Ring; holes: Ring[]; fn?: string };
+  | { kind: 'region'; outer: Ring; holes: Ring[]; fn?: string }
+) & { clear?: boolean };
 
 export const SILK_WIDTH = mm(0.15);
 export const EDGE_WIDTH = mm(0.1);
-export const DESIGNATOR_HEIGHT = mm(1);
 
 const EPS = 1e-6;
 
@@ -65,10 +70,13 @@ export interface Hole {
   d: number;
   plated: boolean;
   via: boolean;
+  /** blind and buried vias: first and last copper layer, 1 based from the top */
+  span?: [number, number];
 }
 
 export function holes(doc: Doc): Hole[] {
   const out: Hole[] = [];
+  const stack = copperStack(doc);
   for (const fp of footprintsOf(doc)) {
     for (const pad of fp.footprint.pads) {
       if (!pad.drill || pad.drill <= 0) continue;
@@ -76,7 +84,12 @@ export function holes(doc: Doc): Hole[] {
       out.push({ x: c.x, y: c.y, d: pad.drill, plated: !pad.npth, via: false });
     }
   }
-  for (const v of doc.items) if (v.kind === 'via' && v.drill > 0) out.push({ x: v.x, y: v.y, d: v.drill, plated: true, via: true });
+  for (const v of doc.items) {
+    if (v.kind !== 'via' || v.drill <= 0) continue;
+    const layers = viaLayers(v, stack);
+    const span: [number, number] | undefined = layers.length && layers.length < stack.length ? [stack.indexOf(layers[0]) + 1, stack.indexOf(layers[layers.length - 1]) + 1] : undefined;
+    out.push({ x: v.x, y: v.y, d: v.drill, plated: true, via: true, ...(span ? { span } : {}) });
+  }
   return out;
 }
 
@@ -169,19 +182,29 @@ function drawingPrims(it: Drawing, outline: boolean, fn?: string, mirror = false
     }
     case 'text': {
       if (outline) return [];
-      const text = plainText(it.text);
-      const cap = it.fontSize * 0.7;
-      if (!text.trim() || cap <= 0) return [];
-      let segs = strokeText(text, it.x, it.y, cap, { rotation: it.rotation, lineSpacing: (it.fontSize * 1.2) / cap });
-      if (mirror && segs.length) {
-        // flipped in world x around its own centre, like the editor shows it
-        const xs = segs.flatMap((sg) => [sg.x1, sg.x2]);
-        const c2 = Math.min(...xs) + Math.max(...xs);
-        segs = segs.map((sg) => ({ ...sg, x1: c2 - sg.x1, x2: c2 - sg.x2 }));
-      }
-      return textPrims(segs, Math.max(cap * 0.15, mm(0.1)), fn);
+      const t = textItemStrokes(it, mirror);
+      return t ? textPrims(t.segs, t.width, fn) : [];
     }
   }
+}
+
+/**
+ * A text item on a physical layer in the single stroke font: cap height 70 %
+ * of the font size, the stroke 15 % of it but at least 0.15 mm (what board
+ * houses print reliably). `mirror`: flipped around its own centre (bottom
+ * layers, as the board is seen from the top).
+ */
+export function textItemStrokes(it: TextItem, mirror = false): { segs: Segment[]; width: number; cap: number } | undefined {
+  const text = plainText(it.text);
+  const cap = it.fontSize * 0.7;
+  if (!text.trim() || cap <= 0) return undefined;
+  let segs = strokeText(text, it.x, it.y, cap, { rotation: it.rotation, lineSpacing: (it.fontSize * 1.2) / cap });
+  if (mirror && segs.length) {
+    const xs = segs.flatMap((sg) => [sg.x1, sg.x2]);
+    const c2 = Math.min(...xs) + Math.max(...xs);
+    segs = segs.map((sg) => ({ ...sg, x1: c2 - sg.x1, x2: c2 - sg.x2 }));
+  }
+  return { segs, width: Math.max(cap * 0.15, DEFAULT_MIN_SILK_WIDTH), cap };
 }
 
 // ---- footprint silkscreen --------------------------------------------------------------------
@@ -230,24 +253,6 @@ function graphicPrims(fp: FootprintItem, g: FootprintGraphic): Prim[] {
   }
 }
 
-/** Readable text, same rule as the editor: rotations in (90°, 270°] are turned by 180°. */
-export function uprightAngle(deg: number): number {
-  const a = ((deg % 360) + 360) % 360;
-  return a > 90 + EPS && a <= 270 + EPS ? a - 180 : a;
-}
-
-function designatorPrims(fp: FootprintItem): Prim[] {
-  if (!fp.name.trim()) return [];
-  const off = fp.refOffset ?? fp.footprint.refPos ?? { x: 0, y: fp.footprint.courtyard.y - mm(0.8) };
-  const at = footprintToWorld(fp, off);
-  const segs = strokeText(fp.name, at.x, at.y, DESIGNATOR_HEIGHT, {
-    rotation: uprightAngle(fp.rotation),
-    mirror: fp.side === 'bottom',
-    anchor: 'middle',
-    valign: 'middle',
-  });
-  return textPrims(segs, SILK_WIDTH);
-}
 
 // ---- layers ----------------------------------------------------------------------------------
 
@@ -261,9 +266,10 @@ function ringArea(r: Ring): number {
   return Math.abs(a) / 2;
 }
 
-export function copperPrims(doc: Doc, side: CopperSide, fills?: ZoneFills): Prim[] {
+export function copperPrims(doc: Doc, side: CuLayer, fills?: ZoneFills): Prim[] {
   const out: Prim[] = [];
-  const onSide = (layer: string) => copperSideOfLayer(doc, layer) === side;
+  const stack = copperStack(doc);
+  const onSide = (layer: string) => cuLayerOf(doc, layer) === side;
   // zone fills first; larger polygons first so that the clear holes of a
   // polygon never erase a smaller island drawn before (islands lie in holes)
   const polys: PolygonWithHoles[] = [];
@@ -276,7 +282,7 @@ export function copperPrims(doc: Doc, side: CopperSide, fills?: ZoneFills): Prim
 
   for (const fp of footprintsOf(doc)) {
     for (const pad of fp.footprint.pads) {
-      if (!padSides(fp, pad).includes(side)) continue;
+      if (!padSides(fp, pad, stack).includes(side)) continue;
       const shape = padGeom(fp, pad);
       if (shape) out.push({ kind: 'flash', shape, fn: pad.drill ? 'ComponentPad' : 'SMDPad,CuDef' });
     }
@@ -287,7 +293,7 @@ export function copperPrims(doc: Doc, side: CopperSide, fills?: ZoneFills): Prim
   }
   for (const d of drawingsOn(doc, (l) => onSide(l.id))) out.push(...drawingPrims(d, false, 'Conductor', side === 'bottom'));
   for (const v of doc.items) {
-    if (v.kind !== 'via') continue;
+    if (v.kind !== 'via' || !viaLayers(v, stack).includes(side)) continue;
     out.push({ kind: 'flash', shape: { kind: 'circle', c: { x: v.x, y: v.y }, d: v.diameter }, fn: 'ViaPad' });
   }
   return out;
@@ -296,6 +302,7 @@ export function copperPrims(doc: Doc, side: CopperSide, fills?: ZoneFills): Prim
 /** Solder mask openings; vias are tented. */
 export function maskPrims(doc: Doc, side: CopperSide, expansion: number): Prim[] {
   const out: Prim[] = [];
+  const stack = copperStack(doc);
   for (const fp of footprintsOf(doc)) {
     for (const pad of fp.footprint.pads) {
       if (pad.npth) {
@@ -303,7 +310,7 @@ export function maskPrims(doc: Doc, side: CopperSide, expansion: number): Prim[]
         if (d > EPS) out.push({ kind: 'flash', shape: { kind: 'circle', c: footprintToWorld(fp, pad), d } });
         continue;
       }
-      if (!padSides(fp, pad).includes(side)) continue;
+      if (!padSides(fp, pad, stack).includes(side)) continue;
       const shape = padGeom(fp, pad, expansion);
       if (shape) out.push({ kind: 'flash', shape, fn: pad.drill ? 'ComponentPad' : 'SMDPad,CuDef' });
     }
@@ -325,15 +332,41 @@ export function pastePrims(doc: Doc, side: CopperSide): Prim[] {
   return out;
 }
 
-export function silkPrims(doc: Doc, side: CopperSide): Prim[] {
-  const out: Prim[] = [];
+/** Silkscreen of one item: footprint graphics, a designator or value, or a drawing. */
+export interface SilkSource {
+  /** item id */
+  id: string;
+  kind: 'footprint' | 'label' | 'drawing';
+  prims: Prim[];
+  label?: PlacedLabel;
+  /** text items: cap height */
+  textHeight?: number;
+}
+
+/** Footprint silkscreen, designators and values, and the drawings on the silk layer of one side, per item. */
+export function silkSources(doc: Doc, side: CopperSide): SilkSource[] {
+  const out: SilkSource[] = [];
   for (const fp of footprintsOf(doc)) {
-    if (fp.side !== side) continue;
-    for (const g of fp.footprint.silk) out.push(...graphicPrims(fp, g));
-    out.push(...designatorPrims(fp));
+    if (fp.side !== side || !fp.footprint.silk.length) continue;
+    out.push({ id: fp.id, kind: 'footprint', prims: fp.footprint.silk.flatMap((g) => graphicPrims(fp, g)) });
   }
-  for (const d of drawingsOn(doc, (l) => l.role === `${side}-silk`)) out.push(...drawingPrims(d, false, undefined, side === 'bottom'));
+  for (const l of placedLabels(doc, side)) out.push({ id: l.fp.id, kind: 'label', prims: textPrims(labelSegments(l), l.width), label: l });
+  for (const d of drawingsOn(doc, (l) => l.role === `${side}-silk`)) {
+    const textHeight = d.kind === 'text' ? textItemStrokes(d)?.cap : undefined;
+    out.push({ id: d.id, kind: 'drawing', prims: drawingPrims(d, false, undefined, side === 'bottom'), ...(textHeight ? { textHeight } : {}) });
+  }
   return out;
+}
+
+export function silkPrims(doc: Doc, side: CopperSide): Prim[] {
+  return silkSources(doc, side).flatMap((s) => s.prims);
+}
+
+/** Silkscreen with the solder mask openings erased: fabs do not print onto pads. */
+export function clippedSilkPrims(doc: Doc, side: CopperSide, maskExpansion: number): Prim[] {
+  const silk = silkPrims(doc, side);
+  if (doc.pcb?.silk?.clipPads === false || !silk.length) return silk;
+  return [...silk, ...maskPrims(doc, side, maskExpansion).map((p): Prim => ({ ...p, fn: undefined, clear: true }))];
 }
 
 /** Corner radius of the rectangular board outline. */
@@ -345,9 +378,9 @@ export function edgePrims(doc: Doc): Prim[] {
   const r = cornerRadius(doc);
   const fn = 'Profile';
   const out: Prim[] = [];
-  const custom = customOutline(doc);
+  const custom = outlineVertices(doc);
   if (custom) {
-    out.push({ kind: 'path', width: EDGE_WIDTH, closed: true, fn, pts: custom });
+    out.push(...elementPrims(outlineElements(custom), fn));
   } else if (r <= EPS) {
     out.push({ kind: 'path', width: EDGE_WIDTH, closed: true, fn, pts: [{ x: 0, y: 0 }, { x: W, y: 0 }, { x: W, y: H }, { x: 0, y: H }] });
   } else {
@@ -364,6 +397,30 @@ export function edgePrims(doc: Doc): Prim[] {
       out.push({ kind: 'arc', width: EDGE_WIDTH, c: k.c, a: k.a, b: k.b, cw: true, fn });
     });
   }
+  // cut-outs and milled slots are part of the profile
+  for (const c of cutoutsOf(doc)) out.push(...elementPrims(cutoutElements(c), fn));
   for (const d of drawingsOn(doc, isBoardLayer)) out.push(...drawingPrims(d, true, fn));
+  return out;
+}
+
+/** Closed outline elements as one path per straight run and an arc per fillet. */
+function elementPrims(els: OutlineEl[], fn: string): Prim[] {
+  if (!els.some((e) => e.kind === 'arc')) return els.length ? [{ kind: 'path', width: EDGE_WIDTH, closed: true, fn, pts: els.map((e) => e.a) }] : [];
+  const out: Prim[] = [];
+  let run: Pt[] = [];
+  const flush = () => {
+    if (run.length >= 2) out.push({ kind: 'path', width: EDGE_WIDTH, fn, pts: run });
+    run = [];
+  };
+  for (const e of els) {
+    if (e.kind === 'line') {
+      if (!run.length) run.push(e.a);
+      run.push(e.b);
+    } else {
+      flush();
+      out.push({ kind: 'arc', width: EDGE_WIDTH, c: e.c, a: e.a, b: e.b, cw: e.cw, fn });
+    }
+  }
+  flush();
   return out;
 }

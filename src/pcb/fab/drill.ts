@@ -4,6 +4,7 @@
 import type { Doc } from '../../model/types.ts';
 import { toMm } from '../units.ts';
 import { holes, type Hole } from './layers.ts';
+import { copperStack } from '../stack.ts';
 import { GENERATOR, safeProjectName, type FabFile } from './types.ts';
 
 const mm3 = (u: number) => {
@@ -34,13 +35,24 @@ export function excellon(doc: Doc, hs: Hole[], fileFunction: string): string {
   return out.join('\n') + '\n';
 }
 
-/** `<project>-PTH.drl` (plated pads and vias) and `<project>-NPTH.drl`. */
+/**
+ * `<project>-PTH.drl` (plated pads and through vias), `<project>-NPTH.drl`
+ * and one file per layer pair of blind/buried vias (`<project>-L1-L2.drl`).
+ */
 export function drillFiles(doc: Doc, project: string): FabFile[] {
   const p = safeProjectName(project);
   const hs = holes(doc);
-  const layers = doc.pcb?.rules.copperLayers ?? 2;
+  const layers = Math.max(2, copperStack(doc).length);
+  const pairs = new Map<string, Hole[]>();
+  for (const h of hs) if (h.span) (pairs.get(h.span.join('-')) ?? pairs.set(h.span.join('-'), []).get(h.span.join('-'))!).push(h);
+  const spans = [...pairs.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   return [
-    { name: `${p}-PTH.drl`, content: excellon(doc, hs.filter((h) => h.plated), `Plated,1,${layers},PTH`) },
+    { name: `${p}-PTH.drl`, content: excellon(doc, hs.filter((h) => h.plated && !h.span), `Plated,1,${layers},PTH`) },
     { name: `${p}-NPTH.drl`, content: excellon(doc, hs.filter((h) => !h.plated), `NonPlated,1,${layers},NPTH`) },
+    ...spans.map((k) => {
+      const [a, b] = k.split('-').map(Number);
+      const kind = a === 1 || b === layers ? 'Blind' : 'Buried';
+      return { name: `${p}-L${a}-L${b}.drl`, content: excellon(doc, pairs.get(k)!, `Plated,${a},${b},${kind}`) };
+    }),
   ];
 }

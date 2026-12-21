@@ -187,6 +187,8 @@ export function itemBounds(item: Item, part: PartLookup): Rect {
       return { x: item.x - item.diameter / 2, y: item.y - item.diameter / 2, w: item.diameter, h: item.diameter };
     case 'zone':
       return rectOfPoints(item.points);
+    case 'cutout':
+      return item.width !== undefined ? inflate(rectOfPoints(item.points), item.width / 2) : rectOfPoints(item.points);
   }
 }
 
@@ -244,7 +246,24 @@ export function hitItem(item: Item, p: Pt, part: PartLookup, tol: number): boole
     case 'zone':
       // zones usually cover everything else, so they are picked at their outline only
       return nearPolyline(p, item.points, true, tol + 2);
+    case 'cutout': {
+      if (item.width !== undefined) {
+        const [a, b = a] = item.points;
+        return !!a && distToSegment(p, a, b) <= item.width / 2 + tol;
+      }
+      return insidePoly(p, item.points) || nearPolyline(p, item.points, true, tol + 2);
+    }
   }
+}
+
+function insidePoly(p: Pt, poly: Pt[]): boolean {
+  let c = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i];
+    const b = poly[j];
+    if (a.y > p.y !== b.y > p.y && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x) c = !c;
+  }
+  return c;
 }
 
 // ---- pins ------------------------------------------------------------------------------

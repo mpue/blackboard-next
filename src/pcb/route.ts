@@ -1,42 +1,46 @@
 // Interactive routing helpers: what copper is under the cursor, 45° track
 // postures and the track width for a net.
 
-import type { CopperSide, Doc, FootprintItem } from '../model/types.ts';
+import type { CuLayer, Doc, FootprintItem } from '../model/types.ts';
 import type { Pt } from '../geometry/geom.ts';
-import { copperSideOfLayer, footprintToWorld, isPowerNet, padShapeWorld, padSides, pointGap, trackShape, viaShape } from './geometry.ts';
+import { footprintToWorld, isPowerNet, padShapeWorld, padSides, pointGap, trackShape, viaShape } from './geometry.ts';
 import { defaultRules } from './defaults.ts';
+import { copperStack, cuLayerOf, layerIdOf, routingStack, viaLayers } from './stack.ts';
 
 export interface CopperHit {
   kind: 'pad' | 'track' | 'via';
   itemId: string;
   net?: string;
-  /** sides the copper exists on */
-  sides: CopperSide[];
+  /** copper layers the copper exists on */
+  sides: CuLayer[];
   /** where a track should start/end: pad or via centre, or the point on the track */
   anchor: Pt;
 }
 
 /** Topmost copper under `p` (pads before vias before tracks), optionally on one side only. */
-export function copperAt(doc: Doc, p: Pt, tol: number, side?: CopperSide, netOf?: (itemId: string) => string | undefined): CopperHit | undefined {
-  const onSide = (sides: CopperSide[]) => !side || sides.includes(side);
+export function copperAt(doc: Doc, p: Pt, tol: number, side?: CuLayer, netOf?: (itemId: string) => string | undefined): CopperHit | undefined {
+  const onSide = (sides: CuLayer[]) => !side || sides.includes(side);
+  const stack = copperStack(doc);
   for (let i = doc.items.length - 1; i >= 0; i--) {
     const it = doc.items[i];
     if (it.kind !== 'footprint') continue;
     const fp = it as FootprintItem;
     for (const pad of fp.footprint.pads) {
-      const sides = padSides(fp, pad);
+      const sides = padSides(fp, pad, stack);
       if (!sides.length || !onSide(sides)) continue;
       if (pointGap(p, padShapeWorld(fp, pad)) <= tol) return { kind: 'pad', itemId: fp.id, net: fp.nets[pad.num], sides, anchor: footprintToWorld(fp, pad) };
     }
   }
   for (let i = doc.items.length - 1; i >= 0; i--) {
     const it = doc.items[i];
-    if (it.kind === 'via' && pointGap(p, viaShape(it)) <= tol) return { kind: 'via', itemId: it.id, net: it.net ?? netOf?.(it.id), sides: ['top', 'bottom'], anchor: { x: it.x, y: it.y } };
+    if (it.kind !== 'via') continue;
+    const sides = viaLayers(it, stack);
+    if (onSide(sides) && pointGap(p, viaShape(it)) <= tol) return { kind: 'via', itemId: it.id, net: it.net ?? netOf?.(it.id), sides, anchor: { x: it.x, y: it.y } };
   }
   for (let i = doc.items.length - 1; i >= 0; i--) {
     const it = doc.items[i];
     if (it.kind !== 'track') continue;
-    const s = copperSideOfLayer(doc, it.layer);
+    const s = cuLayerOf(doc, it.layer);
     if (!s || !onSide([s]) || pointGap(p, trackShape(it)) > tol) continue;
     // snap to an end point when close, else onto the centre line
     const ends = [
@@ -76,19 +80,12 @@ export function trackWidthFor(doc: Doc, net: string | undefined): number {
   return isPowerNet(net) ? rules.powerTrackWidth : rules.trackWidth;
 }
 
-/** Copper layer ids by side. */
-export function copperLayers(doc: Doc): Partial<Record<CopperSide, string>> {
-  const top = doc.layers.find((l) => l.role === 'top-copper')?.id;
-  const bottom = doc.layers.find((l) => l.role === 'bottom-copper')?.id;
-  return { top, bottom };
-}
-
-/** Copper layer to route on: the current layer if it is copper, else the side's default. */
+/** Copper layer to route on: the current layer if it is copper, else the default of its side. */
 export function routingLayer(doc: Doc, current: string): string | undefined {
-  if (copperSideOfLayer(doc, current)) return current;
-  const { top, bottom } = copperLayers(doc);
-  const single = doc.pcb?.rules.copperLayers === 1;
+  const stack = routingStack(doc);
+  const cu = cuLayerOf(doc, current);
+  if (cu && stack.includes(cu)) return current;
   const role = doc.layers.find((l) => l.id === current)?.role;
-  if (role === 'bottom-silk' || single) return bottom ?? top;
-  return top ?? bottom;
+  const want = role === 'bottom-silk' ? 'bottom' : 'top';
+  return layerIdOf(doc, stack.includes(want) ? want : stack[0] ?? 'top');
 }

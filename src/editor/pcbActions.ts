@@ -2,7 +2,9 @@
 
 import type { Draft } from 'immer';
 import type { Doc, FootprintDef, FootprintItem, Item } from '../model/types.ts';
-import { activeDoc, commit, openDoc, select, toast, useStore } from '../store/store.ts';
+import { activeDoc, commit, openDoc, select, setCurrentLayer, toast, useStore } from '../store/store.ts';
+import { adjacentLayer, cuLayerOf, layerIdOf, routingStack } from '../pcb/stack.ts';
+import { boardSdf, boardVertices } from '../pcb/outline.ts';
 import { t } from '../i18n/i18n.ts';
 import { annotate, extractPcbNetlist, type FromSchematicWarning, type PcbComponent } from '../pcb/fromSchematic.ts';
 import { findFootprint } from './footprintLookup.ts';
@@ -108,6 +110,21 @@ export function reportWarnings(warnings: FromSchematicWarning[]) {
         toast(t('pcb.warnMultiUnit', { ref: w.ref }), 'info');
         break;
     }
+  }
+}
+
+/** Makes the copper layer above or below the current one the active layer (PageUp/PageDown). */
+export function stepCopperLayer(dir: 1 | -1) {
+  const ds = activeDoc();
+  if (!ds || ds.doc.type !== 'PCB') return;
+  const stack = routingStack(ds.doc);
+  if (!stack.length) return;
+  const cu = cuLayerOf(ds.doc, ds.currentLayer);
+  const next = cu && stack.includes(cu) ? adjacentLayer(stack, cu, dir) : stack[dir > 0 ? 0 : stack.length - 1];
+  const id = layerIdOf(ds.doc, next);
+  if (id) {
+    setCurrentLayer(id);
+    toast(t('pcb.layerSwitch', { layer: ds.doc.layers.find((l) => l.id === id)?.name ?? next }), 'info');
   }
 }
 
@@ -315,18 +332,40 @@ export function resetOutline() {
   });
 }
 
-/** Four M3 mounting holes, 3.5 mm from the corners of the (rectangular) board. */
+/**
+ * Where corner mounting holes go: `e` from both edges of every convex corner
+ * of the outline (rectangle or free), as long as the hole fits on the board.
+ */
+export function cornerSpots(doc: Doc, e: number, holeRadius: number): [number, number][] {
+  const vs = boardVertices(doc);
+  const sdf = boardSdf(doc);
+  const out: [number, number][] = [];
+  vs.forEach((v, i) => {
+    const p = vs[(i + vs.length - 1) % vs.length];
+    const q = vs[(i + 1) % vs.length];
+    const lp = Math.hypot(p.x - v.x, p.y - v.y);
+    const lq = Math.hypot(q.x - v.x, q.y - v.y);
+    if (lp < 1e-9 || lq < 1e-9) return;
+    const u = { x: (p.x - v.x) / lp, y: (p.y - v.y) / lp };
+    const w = { x: (q.x - v.x) / lq, y: (q.y - v.y) / lq };
+    const theta = Math.acos(Math.max(-1, Math.min(1, u.x * w.x + u.y * w.y)));
+    if (theta < 0.2 || theta > (150 * Math.PI) / 180) return;
+    const bl = Math.hypot(u.x + w.x, u.y + w.y);
+    const d = e / Math.sin(theta / 2);
+    const at = { x: v.x + ((u.x + w.x) / bl) * d, y: v.y + ((u.y + w.y) / bl) * d };
+    // reflex corners point outwards, rounded corners may be too tight
+    if (-sdf(at.x, at.y) < holeRadius + mm(0.5)) return;
+    out.push([at.x, at.y]);
+  });
+  return out;
+}
+
+/** M3 mounting holes, 3.5 mm from the edges in every corner of the board. */
 export function addMountingHoles() {
   const ds = activeDoc();
   const def = findFootprint('MountingHole_3.2mm_M3');
   if (!ds || ds.doc.type !== 'PCB' || !def) return;
-  const e = mm(3.5);
-  const spots = [
-    [e, e],
-    [ds.doc.width - e, e],
-    [ds.doc.width - e, ds.doc.height - e],
-    [e, ds.doc.height - e],
-  ];
+  const spots = cornerSpots(ds.doc, mm(3.5), mm(1.6));
   const work = { ...ds.doc, items: [...ds.doc.items] };
   const holes = spots.map(([x, y]) => {
     const h = makeFootprintItem(work, def, x, y, 'top');

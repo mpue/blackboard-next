@@ -3,7 +3,7 @@
 
 import { useMemo } from 'react';
 import type { Draft } from 'immer';
-import type { CopperSide, FootprintItem, Item, PcbItem, SymbolItem, TrackItem, ViaItem, ZoneItem } from '../model/types.ts';
+import type { CopperSide, CuLayer, CutoutItem, FootprintItem, Item, PcbItem, SymbolItem, TrackItem, ViaItem, ZoneItem } from '../model/types.ts';
 import { activeDoc, openDialog, updateItems, useStore } from '../store/store.ts';
 import { PenLine } from 'lucide-react';
 import { useT } from '../i18n/i18n.ts';
@@ -11,8 +11,10 @@ import { FOOTPRINTS } from '../pcb/footprints/index.ts';
 import { findFootprint } from '../editor/footprintLookup.ts';
 import { guessFootprint } from '../pcb/fromSchematic.ts';
 import { copperLayerFor } from '../pcb/place.ts';
+import { copperStack, cuOfLayer, viaKind, viaLayers, viaSpan } from '../pcb/stack.ts';
 import { mm, toMm } from '../pcb/units.ts';
-import { Field, NumberInput, Select, TextInput } from './primitives.tsx';
+import { Check, Field, NumberInput, Select, TextInput } from './primitives.tsx';
+import { placeLabel, type LabelKind } from '../pcb/silk.ts';
 
 function edit<T extends Item>(item: T, fn: (it: Draft<T>) => void) {
   updateItems([item.id], (i) => fn(i as Draft<T>));
@@ -72,17 +74,59 @@ export function SymbolFootprintField({ item }: { item: SymbolItem }) {
   );
 }
 
+/** Copper layers in stack order, for selects. */
+function useCopperOptions(): { value: string; label: string; cu: CuLayer }[] {
+  const layers = useStore((s) => activeDoc(s)!.doc.layers);
+  return useMemo(() => copperStack({ layers }).flatMap((cu) => layers.filter((l) => cuOfLayer(l) === cu).map((l) => ({ value: l.id, label: l.name, cu }))), [layers]);
+}
+
 function CopperLayerField({ item }: { item: TrackItem | ZoneItem }) {
   const t = useT();
-  const layers = useStore((s) => activeDoc(s)!.doc.layers);
+  const options = useCopperOptions();
   return (
     <Field label={t('props.layer')}>
-      <Select
-        value={item.layer}
-        options={layers.filter((l) => l.role === 'top-copper' || l.role === 'bottom-copper').map((l) => ({ value: l.id, label: l.name }))}
-        onChange={(v) => edit(item, (i) => (i.layer = v))}
-      />
+      <Select value={item.layer} options={options} onChange={(v) => edit(item, (i) => (i.layer = v))} />
     </Field>
+  );
+}
+
+/** Through, blind or buried; blind/buried vias get their first and last layer. */
+function ViaSpanFields({ item }: { item: ViaItem }) {
+  const t = useT();
+  const options = useCopperOptions();
+  const stack = options.map((o) => o.cu);
+  if (stack.length < 3) return null;
+  const kind = viaKind(item, stack);
+  const span = viaLayers(item, stack);
+  const setSpan = (a: CuLayer, b: CuLayer) =>
+    edit(item, (i) => {
+      delete i.from;
+      delete i.to;
+      Object.assign(i, viaSpan(stack, a, b));
+    });
+  const layerSelect = (value: CuLayer, onChange: (cu: CuLayer) => void) => (
+    <Select value={value} options={options.map((o) => ({ value: o.cu, label: o.label }))} onChange={(v) => onChange(v as CuLayer)} />
+  );
+  return (
+    <>
+      <Field label={t('props.viaType')}>
+        <Select
+          value={kind === 'through' ? 'through' : 'span'}
+          options={[
+            { value: 'through', label: t('via.through') },
+            { value: 'span', label: t('via.blindBuried') },
+          ]}
+          onChange={(v) => (v === 'through' ? setSpan(stack[0], stack[stack.length - 1]) : setSpan(stack[0], stack[1]))}
+        />
+      </Field>
+      {kind !== 'through' && (
+        <>
+          <Field label={t('props.viaFrom')}>{layerSelect(span[0], (cu) => setSpan(cu, cu === span[span.length - 1] ? span[0] : span[span.length - 1]))}</Field>
+          <Field label={t('props.viaTo')}>{layerSelect(span[span.length - 1], (cu) => setSpan(cu === span[0] ? span[span.length - 1] : span[0], cu))}</Field>
+          <div className="text-right text-[11px] text-muted">{t(kind === 'blind' ? 'via.blindHint' : 'via.buriedHint')}</div>
+        </>
+      )}
+    </>
   );
 }
 
@@ -131,6 +175,8 @@ function FootprintFields({ item }: { item: FootprintItem }) {
         <MmInput value={item.x} step={0.635} onCommit={(v) => edit(item, (i) => (i.x = v))} />
         <MmInput value={item.y} step={0.635} onCommit={(v) => edit(item, (i) => (i.y = v))} />
       </Field>
+      <LabelFields item={item} kind="ref" />
+      <LabelFields item={item} kind="value" />
       <div className="grid gap-1 rounded-md bg-panel-2 p-2 text-[11.5px]">
         <div className="font-medium">{item.footprint.name}</div>
         <div className="text-muted">{item.footprint.description}</div>
@@ -148,6 +194,53 @@ function FootprintFields({ item }: { item: FootprintItem }) {
         )}
       </div>
     </>
+  );
+}
+
+/** Designator or value on the silkscreen: shown, height, angle, position. */
+function LabelFields({ item, kind }: { item: FootprintItem; kind: LabelKind }) {
+  const t = useT();
+  const silk = useStore((s) => activeDoc(s)?.doc.pcb?.silk);
+  const placed = placeLabel(item, kind, silk);
+  const key = kind === 'ref' ? 'refLabel' : 'valueLabel';
+  const label = item[key];
+  const set = (patch: Partial<NonNullable<FootprintItem['refLabel']>>) => edit(item, (i) => (i[key] = { ...i[key], ...patch }));
+  const moved = label?.x !== undefined || (kind === 'ref' && !!item.refOffset);
+  return (
+    <div className="grid gap-1.5 border-t border-line pt-2">
+      <Check checked={placed.visible} onChange={(v) => set({ visible: v })} label={t(kind === 'ref' ? 'silk.showRef' : 'silk.showValue')} />
+      {placed.visible && (
+        <>
+          <Field label={t('silk.textSize')}>
+            <MmInput value={placed.size} min={0.3} step={0.1} onCommit={(v) => set({ size: v })} />
+          </Field>
+          <Field label={t('silk.textWidth')}>
+            <MmInput value={placed.width} min={0.05} step={0.01} onCommit={(v) => set({ width: v })} />
+          </Field>
+          <Field label={t('silk.textAngle')}>
+            <Select value={label?.rotation ?? 0} options={[0, 90, 180, 270].map((v) => ({ value: v, label: `${v}°` }))} onChange={(v) => set({ rotation: Number(v) })} />
+          </Field>
+          {moved && (
+            <div className="flex justify-end">
+              <button
+                className="text-[12px] text-accent hover:underline"
+                onClick={() =>
+                  edit(item, (i) => {
+                    if (i[key]) {
+                      delete i[key]!.x;
+                      delete i[key]!.y;
+                    }
+                    if (kind === 'ref') delete i.refOffset;
+                  })
+                }
+              >
+                {t('silk.resetPos')}
+              </button>
+            </div>
+          )}
+        </>
+      )}
+    </div>
   );
 }
 
@@ -215,12 +308,51 @@ export function PcbItemFields({ item }: { item: PcbItem }) {
           <Field label={t('props.drill')}>
             <MmInput value={item.drill} min={0.1} onCommit={(v) => edit(item, (i) => (i.drill = v))} />
           </Field>
+          <ViaSpanFields item={item} />
           <NetField item={item} />
         </>
       );
     case 'zone':
       return <ZoneFields item={item} />;
+    case 'cutout':
+      return <CutoutFields item={item} />;
   }
+}
+
+/** Polygon cut-outs, milled slots and round cut-outs. */
+function CutoutFields({ item }: { item: CutoutItem }) {
+  const t = useT();
+  const kind = item.width === undefined ? 'polygon' : item.points.length > 1 ? 'slot' : 'round';
+  const [a, b] = item.points;
+  return (
+    <>
+      <Field label={t('props.cutoutKind')}>
+        <span className="text-[12px]">{t(`cutout.${kind}`)}</span>
+      </Field>
+      {item.width !== undefined && (
+        <Field label={t(kind === 'round' ? 'props.diameter' : 'props.slotWidth')}>
+          <MmInput value={item.width} min={0.3} step={0.1} onCommit={(v) => edit(item, (i) => (i.width = v))} />
+        </Field>
+      )}
+      {kind === 'slot' && (
+        <Field label={t('props.slotLength')}>
+          <MmInput
+            value={Math.hypot(b.x - a.x, b.y - a.y)}
+            min={0.1}
+            step={0.5}
+            onCommit={(len) =>
+              edit(item, (i) => {
+                // longer or shorter around the first end, in the same direction
+                const [p, q] = i.points;
+                const l = Math.hypot(q.x - p.x, q.y - p.y) || 1;
+                i.points[1] = { x: p.x + ((q.x - p.x) / l) * len, y: p.y + ((q.y - p.y) / l) * len };
+              })
+            }
+          />
+        </Field>
+      )}
+    </>
+  );
 }
 
 /** Width of several selected tracks at once. */

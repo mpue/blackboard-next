@@ -9,6 +9,7 @@ import {
   fitToView,
   gestureUpdate,
   magnetAttachments,
+  removeItems,
   select,
   setCurrentLayer,
   setTool,
@@ -20,7 +21,7 @@ import {
   type DocState,
 } from '../store/store.ts';
 import { useCursor } from '../store/cursor.ts';
-import type { Doc, Item, LineItem, PartDef, SymbolItem, TrackItem, ViaItem, ZoneItem } from '../model/types.ts';
+import type { CutoutItem, CuLayer, Doc, FootprintItem, Item, LineItem, OutlineVertex, PartDef, SymbolItem, TrackItem, ViaItem, ZoneItem } from '../model/types.ts';
 import { isBoardLayer, isSchematicDoc, isTwoPoint, MM_PER_UNIT, RASTER } from '../model/types.ts';
 import { uid } from '../model/id.ts';
 import { nextDesignator, partLookup, translateItem } from '../model/ops.ts';
@@ -51,11 +52,13 @@ import { useT } from '../i18n/i18n.ts';
 import { PcbView } from '../render/PcbView.tsx';
 import { Junctions } from '../render/Junctions.tsx';
 import { copperAt, posture, routingLayer, trackWidthFor } from '../pcb/route.ts';
-import { copperSideOfLayer } from '../pcb/geometry.ts';
-import { copperLayerFor } from '../pcb/place.ts';
+import { cuLayerOf, layerIdOf, pairedLayer, routingStack, viaSpan } from '../pcb/stack.ts';
+import { labelAt, labelLocal, type LabelKind } from '../pcb/silk.ts';
 import { defaultRules } from '../pcb/defaults.ts';
 import { mm } from '../pcb/units.ts';
-import { outlineBounds } from '../pcb/outline.ts';
+import { boardVertices, elementsPolygon, outerSdf, outlineElements } from '../pcb/outline.ts';
+import { applyOutline, cutOutline, isSimpleOutline, itemsOutside } from '../pcb/cut.ts';
+import { toMm } from '../pcb/units.ts';
 import { netKeys, usePcbDerived, type PcbDerived } from './pcbDerived.ts';
 import type { RatsLine } from '../pcb/connectivity.ts';
 import { useZoneFills } from './zoneFills.ts';
@@ -71,6 +74,12 @@ type Drag =
   | { kind: 'marquee'; start: Pt; cur: Pt; mode: 'replace' | 'add' }
   | { kind: 'move'; start: Pt; anchor: Pt; started: boolean; sx: number; sy: number; ids: Set<string>; attached: Attachment[]; toggle?: string; momentary?: boolean }
   | { kind: 'endpoint'; id: string; which: 1 | 2; started: boolean; attached: Attachment[] }
+  /** designator or value of a footprint on the silkscreen */
+  | { kind: 'label'; id: string; which: LabelKind; start: Pt; at: Pt; started: boolean; sx: number; sy: number }
+  /** corner of the board outline */
+  | { kind: 'vertex'; index: number; verts: OutlineVertex[]; started: boolean; sx: number; sy: number }
+  /** milled slot being drawn */
+  | { kind: 'slot'; start: Pt; cur: Pt; sx: number; sy: number; moved: boolean }
   | { kind: 'resize'; id: string; fixed: Pt }
   | { kind: 'shape'; shape: 'box' | 'ellipse'; start: Pt; cur: Pt }
   | { kind: 'measure'; start: Pt; cur: Pt };
@@ -85,8 +94,12 @@ interface Preview {
   snapPin?: Pt;
   /** track being routed */
   route?: { pts: Pt[]; width: number; layer: string };
-  /** copper zone being drawn */
+  /** copper zone, outline or cut-out being drawn */
   zone?: Pt[];
+  /** milled slot being drawn: centre line and width */
+  slot?: { a: Pt; b: Pt; w: number };
+  /** cut line and the piece of the board that stays */
+  cut?: { a: Pt; b: Pt; keep?: Pt[] };
   /** net highlighted with the check tool on PCBs */
   pcbNet?: string;
 }
@@ -97,15 +110,23 @@ interface RouteState {
   width: number;
   net?: string;
   diagonalFirst: boolean;
+  /**
+   * Layer switch at `from` without a segment since: pressing the key again
+   * moves the route on to the next candidate layer (the via is adjusted).
+   */
+  via?: { id?: string; arrived: CuLayer; candidates: CuLayer[]; blind: boolean };
 }
 
 const HANDLE_PX = 9;
+/** default width of milled slots and diameter of round cut-outs */
+const SLOT_WIDTH = mm(1);
+const ROUND_CUTOUT = mm(3);
 
 function anchorOf(it: Item, doc: Doc): Pt {
   const pins = itemPins(it, partLookup(doc));
   if (pins.length) return pins[0];
   if (isTwoPoint(it)) return { x: it.x1, y: it.y1 };
-  if (it.kind === 'zone') return it.points[0] ?? { x: 0, y: 0 };
+  if (it.kind === 'zone' || it.kind === 'cutout') return it.points[0] ?? { x: 0, y: 0 };
   return { x: it.x, y: it.y };
 }
 
@@ -124,6 +145,8 @@ export function Canvas() {
   const chainStart = useRef<Pt | null>(null);
   const route = useRef<RouteState | null>(null);
   const zonePts = useRef<Pt[] | null>(null);
+  /** cut tool: first point, then the cut line */
+  const cutLine = useRef<{ a: Pt; b?: Pt } | null>(null);
   const lastCursor = useRef<Pt>({ x: 0, y: 0 });
   /** schematic wires: horizontal leg first ("/" toggles) */
   const wireHFirst = useRef(true);
@@ -177,6 +200,7 @@ export function Canvas() {
     chainStart.current = null;
     route.current = null;
     zonePts.current = null;
+    cutLine.current = null;
     drag.current = null;
     setPreview({});
     useCursor.setState({ measure: null });
@@ -237,7 +261,7 @@ export function Canvas() {
 
   // ---- PCB routing -----------------------------------------------------------------------------
   const routeTarget = useCallback(
-    (d: DocState, raw: Pt, side?: 'top' | 'bottom') => {
+    (d: DocState, raw: Pt, side?: CuLayer) => {
       const hit = copperAt(d.doc, raw, 4 / d.view.zoom, side);
       return { hit, at: hit?.anchor ?? snapPt(raw) };
     },
@@ -259,29 +283,73 @@ export function Canvas() {
       if (Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y) < 1e-6) continue;
       tracks.push({ id: uid(), kind: 'track', layer: r.layer, x1: pts[i - 1].x, y1: pts[i - 1].y, x2: pts[i].x, y2: pts[i].y, width: r.width, ...(n ? { net: n } : {}) });
     }
-    if (tracks.length) addItems(tracks, undefined, false);
+    if (tracks.length) {
+      addItems(tracks, undefined, false);
+      r.via = undefined;
+    }
     r.from = to;
     if (!r.net && n) r.net = n;
   }, []);
 
-  /** "V" while routing: via at the cursor, continue on the other copper layer. */
-  const viaAndSwitchLayer = useCallback(() => {
-    const d = activeDoc();
-    const r = route.current;
-    if (!d || !r) return;
-    const rules = d.doc.pcb?.rules ?? defaultRules();
-    if (rules.copperLayers === 1) return;
-    const side = copperSideOfLayer(d.doc, r.layer);
-    const { hit, at } = routeTarget(d, lastCursor.current, side);
-    commitRoute(at, hit?.net);
-    if (hit?.kind !== 'via' && !(hit?.kind === 'pad' && hit.sides.length === 2)) {
-      const via: ViaItem = { id: uid(), kind: 'via', layer: copperLayerFor(d.doc, 'top'), x: at.x, y: at.y, diameter: rules.viaDiameter, drill: rules.viaDrill, ...(r.net ? { net: r.net } : {}) };
-      addItems([via], undefined, false);
-    }
-    r.layer = copperLayerFor(d.doc, side === 'top' ? 'bottom' : 'top');
-    setCurrentLayer(r.layer);
-    showRoute(r, at);
-  }, [routeTarget, commitRoute, showRoute]);
+  /**
+   * Layer switch while routing: a via at the cursor and the route goes on on
+   * another copper layer. `pair`: the opposite side (from an inner layer the
+   * top), `down`/`up`: the neighbouring layer. Pressed again before the next
+   * segment, the route moves on to the following layer and the via is
+   * adjusted; after the last one it returns to where it came from (no via).
+   * `blind`: the via only spans the layers between (blind/buried via).
+   */
+  const switchLayer = useCallback(
+    (pick: 'pair' | 'down' | 'up', blind: boolean) => {
+      const d = activeDoc();
+      const r = route.current;
+      if (!d || !r) return;
+      const stack = routingStack(d.doc);
+      const cur = cuLayerOf(d.doc, r.layer);
+      if (stack.length < 2 || !cur) return;
+      const rules = d.doc.pcb?.rules ?? defaultRules();
+      const prev = r.via;
+      let target: CuLayer;
+      if (prev && prev.blind === blind) {
+        const i = prev.candidates.indexOf(cur);
+        target = i >= 0 && i + 1 < prev.candidates.length ? prev.candidates[i + 1] : prev.arrived;
+      } else {
+        const { hit, at } = routeTarget(d, lastCursor.current, cur);
+        commitRoute(at, hit?.net);
+        const i = stack.indexOf(cur);
+        const ordered = pick === 'pair' ? [pairedLayer(stack, cur), ...stack.slice(i + 1), ...stack.slice(0, i)] : pick === 'down' ? stack.slice(i + 1) : stack.slice(0, i).reverse();
+        const candidates = [...new Set(ordered)].filter((l) => l !== cur);
+        if (!candidates.length) return;
+        target = candidates[0];
+        // vias and plated pads already connect the layers
+        const through = hit && (hit.kind === 'via' || hit.kind === 'pad') && hit.sides.includes(cur) && hit.sides.includes(target);
+        r.via = { arrived: cur, candidates, blind, ...(through ? {} : { id: uid() }) };
+        if (r.via.id) {
+          const span = blind ? viaSpan(stack, cur, target) : undefined;
+          const via: ViaItem = { id: r.via.id, kind: 'via', layer: layerIdOf(d.doc, 'top') ?? r.layer, x: at.x, y: at.y, diameter: rules.viaDiameter, drill: rules.viaDrill, ...(r.net ? { net: r.net } : {}), ...span };
+          addItems([via], undefined, false);
+        }
+      }
+      const v = r.via!;
+      if (target === v.arrived) {
+        // full circle: back on the layer the route came from, no via needed
+        if (v.id) removeItems([v.id]);
+        r.via = undefined;
+      } else if (v.id && prev) {
+        const span = v.blind ? viaSpan(stack, v.arrived, target) : undefined;
+        updateItems([v.id], (it) => {
+          if (it.kind !== 'via') return;
+          delete it.from;
+          delete it.to;
+          Object.assign(it, span);
+        });
+      }
+      r.layer = layerIdOf(d.doc, target) ?? r.layer;
+      setCurrentLayer(r.layer);
+      showRoute(r, r.from);
+    },
+    [routeTarget, commitRoute, showRoute],
+  );
 
   const finishZone = useCallback(() => {
     const d = activeDoc();
@@ -304,14 +372,65 @@ export function Canvas() {
     zonePts.current = null;
     setPreview({});
     if (!d || d.doc.type !== 'PCB' || !pts || pts.length < 3) return;
-    const b = outlineBounds(pts);
-    commit((doc) => {
-      for (const it of doc.items) translateItem(it as Item, -b.x, -b.y);
-      if (doc.pcb) doc.pcb.outline = pts.map((p) => ({ x: p.x - b.x, y: p.y - b.y }));
-      doc.width = b.w;
-      doc.height = b.h;
-    });
+    if (!isSimpleOutline(pts)) {
+      toast(t('outline.invalid'), 'error');
+      return;
+    }
+    commit((doc) => void applyOutline(doc as Doc, pts));
     window.dispatchEvent(new Event('bb:fit'));
+  }, [t]);
+
+  /** A polygon milled out of the board. */
+  const finishCutout = useCallback(() => {
+    const d = activeDoc();
+    const pts = zonePts.current;
+    zonePts.current = null;
+    setPreview({});
+    if (!d || d.doc.type !== 'PCB' || !pts || pts.length < 3) return;
+    if (!isSimpleOutline(pts)) {
+      toast(t('outline.invalid'), 'error');
+      return;
+    }
+    const layer = d.doc.layers.find((l) => l.role === 'outline')?.id ?? d.currentLayer;
+    const cut: CutoutItem = { id: uid(), kind: 'cutout', layer, points: pts };
+    addItems([cut]);
+  }, [t]);
+
+  /** Cuts the board along a–b and keeps the piece at `keep`. */
+  const applyCut = useCallback(
+    (d: DocState, a: Pt, b: Pt, keep: Pt) => {
+      const vs = cutOutline(d.doc, a, b, keep);
+      if (!vs) {
+        toast(t('pcb.cutMiss'), 'error');
+        return;
+      }
+      commit((doc) => {
+        applyOutline(doc as Doc, vs);
+        // cut-outs on the piece that was cut away go with it
+        const sdf = outerSdf(doc as Doc);
+        doc.items = doc.items.filter((it) => it.kind !== 'cutout' || it.points.some((q) => sdf(q.x, q.y) < 0));
+      });
+      const after = activeDoc()!.doc;
+      toast(t('pcb.cutDone', { w: toMm(after.width).toFixed(1), h: toMm(after.height).toFixed(1) }), 'success');
+      const outside = itemsOutside(after).length;
+      if (outside) toast(t('pcb.cutOutside', { count: outside }), 'info');
+      window.dispatchEvent(new Event('bb:fit'));
+    },
+    [t],
+  );
+
+  /** Corner or edge middle mark of the board outline under the cursor (outline tool). */
+  const outlineHandleAt = useCallback((d: DocState, raw: Pt): { kind: 'vertex' | 'mid'; index: number } | undefined => {
+    const vs = boardVertices(d.doc);
+    const tol = HANDLE_PX / d.view.zoom;
+    const i = vs.findIndex((v) => Math.hypot(v.x - raw.x, v.y - raw.y) <= tol);
+    if (i >= 0) return { kind: 'vertex', index: i };
+    for (let k = 0; k < vs.length; k++) {
+      const a = vs[k];
+      const b = vs[(k + 1) % vs.length];
+      if (Math.hypot((a.x + b.x) / 2 - raw.x, (a.y + b.y) / 2 - raw.y) <= tol) return { kind: 'mid', index: k };
+    }
+    return undefined;
   }, []);
 
   // routing keys must win over the global shortcuts ("v" = select tool)
@@ -329,18 +448,22 @@ export function Canvas() {
       if (e.key === 'v' || e.key === 'V') {
         e.preventDefault();
         e.stopImmediatePropagation();
-        viaAndSwitchLayer();
+        switchLayer(e.shiftKey ? 'down' : 'pair', e.shiftKey);
+      } else if (e.key === 'PageDown' || e.key === 'PageUp') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        switchLayer(e.key === 'PageDown' ? 'down' : 'up', e.shiftKey);
       } else if (e.key === '/') {
         e.preventDefault();
         e.stopImmediatePropagation();
         route.current.diagonalFirst = !route.current.diagonalFirst;
         const d = activeDoc();
-        if (d) showRoute(route.current, routeTarget(d, lastCursor.current, copperSideOfLayer(d.doc, route.current.layer)).at);
+        if (d) showRoute(route.current, routeTarget(d, lastCursor.current, cuLayerOf(d.doc, route.current.layer)).at);
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [viaAndSwitchLayer, showRoute, routeTarget]);
+  }, [switchLayer, showRoute, routeTarget]);
 
   // ---- wheel zoom (native listener: must not be passive) -------------------------------------
   useEffect(() => {
@@ -376,12 +499,13 @@ export function Canvas() {
       }
       if (e.key === 'Escape') {
         if (drag.current) {
-          if (drag.current.kind === 'move' || drag.current.kind === 'endpoint' || drag.current.kind === 'resize') cancelGesture();
+          if (drag.current.kind === 'move' || drag.current.kind === 'endpoint' || drag.current.kind === 'resize' || drag.current.kind === 'label' || (drag.current.kind === 'vertex' && drag.current.started)) cancelGesture();
           drag.current = null;
         }
         chainStart.current = null;
         route.current = null;
         zonePts.current = null;
+        cutLine.current = null;
         setPreview({});
         setMenu(null);
         const s = useStore.getState();
@@ -401,6 +525,15 @@ export function Canvas() {
   }, []);
 
   // ---- pointer handling ----------------------------------------------------------------------------
+  /** Next corner of a zone, outline or cut-out being drawn. */
+  const addPolygonPoint = (p: Pt) => {
+    const pts = zonePts.current ?? [];
+    const last = pts[pts.length - 1];
+    if (last && Math.hypot(last.x - p.x, last.y - p.y) < 1e-6) return;
+    zonePts.current = [...pts, p];
+    setPreview({ zone: zonePts.current });
+  };
+
   const onPointerDown = (e: RPointerEvent<SVGSVGElement>) => {
     const d = activeDoc();
     if (!d) return;
@@ -461,8 +594,22 @@ export function Canvas() {
             }
           }
         }
-        const hit = hitTest(d, raw);
         const additive = e.shiftKey || e.ctrlKey || e.metaKey;
+        // designators and values are picked and dragged on their own
+        if (d.doc.type === 'PCB' && !additive) {
+          const silkSides = (['top', 'bottom'] as const).filter((side) => {
+            const l = d.doc.layers.find((x) => x.role === `${side}-silk`);
+            return !!l && l.visible && !l.locked;
+          });
+          const label = labelAt(d.doc, raw, silkSides, 2 / d.view.zoom);
+          const owner = label && d.doc.layers.find((l) => l.id === label.fp.layer);
+          if (label && owner?.visible && !owner.locked && (label.kind === 'value' || s.settings.showNames)) {
+            select([label.fp.id]);
+            drag.current = { kind: 'label', id: label.fp.id, which: label.kind, start: raw, at: label.at, started: false, sx: e.clientX, sy: e.clientY };
+            return;
+          }
+        }
+        const hit = hitTest(d, raw);
         if (hit) {
           let ids = d.selection;
           if (additive) {
@@ -540,8 +687,8 @@ export function Canvas() {
         }
         if (s.tool === 'wire') {
           // on PCBs drawings belong to silkscreen or outline, never to copper
-          const pcbSide = d.doc.type === 'PCB' ? copperSideOfLayer(d.doc, layer) : undefined;
-          const lineLayer = pcbSide ? (d.doc.layers.find((l) => l.role === `${pcbSide}-silk`)?.id ?? layer) : layer;
+          const pcbSide = d.doc.type === 'PCB' ? cuLayerOf(d.doc, layer) : undefined;
+          const lineLayer = pcbSide ? (d.doc.layers.find((l) => l.role === (pcbSide === 'bottom' ? 'bottom-silk' : 'top-silk'))?.id ?? layer) : layer;
           const pcbLayerColor = d.doc.type === 'PCB' ? d.doc.layers.find((l) => l.id === lineLayer)?.color : undefined;
           const color = pcbLayerColor ?? (s.settings.useLayerColor ? (d.doc.layers.find((l) => l.id === layer)?.color ?? s.drawStyle.color) : s.drawStyle.color);
           const line: LineItem = {
@@ -622,17 +769,17 @@ export function Canvas() {
         if (!r) {
           const lay = routingLayer(d.doc, d.currentLayer);
           if (!lay) return;
-          const side = copperSideOfLayer(d.doc, lay);
+          const side = cuLayerOf(d.doc, lay);
           const hit = copperAt(d.doc, raw, 4 / d.view.zoom);
-          // a pad that only exists on the other side decides the layer
-          const startLayer = hit && side && !hit.sides.includes(side) ? copperLayerFor(d.doc, hit.sides[0]) : lay;
+          // a pad that only exists on another layer decides the layer
+          const startLayer = hit && side && !hit.sides.includes(side) ? (layerIdOf(d.doc, hit.sides[0]) ?? lay) : lay;
           const from = hit?.anchor ?? p;
           route.current = { from, layer: startLayer, width: trackWidthFor(d.doc, hit?.net), net: hit?.net, diagonalFirst: false };
           if (startLayer !== d.currentLayer) setCurrentLayer(startLayer);
           showRoute(route.current, from);
           return;
         }
-        const { hit, at } = routeTarget(d, raw, copperSideOfLayer(d.doc, r.layer));
+        const { hit, at } = routeTarget(d, raw, cuLayerOf(d.doc, r.layer));
         // like in KiCad a track never ends on copper of another net
         if (hit && r.net && hit.net && hit.net !== r.net) {
           toast(t('pcb.otherNet', { net: hit.net }), 'error');
@@ -651,19 +798,61 @@ export function Canvas() {
         const hit = copperAt(d.doc, raw, 4 / d.view.zoom);
         if (hit?.kind === 'via' || rules.copperLayers === 1) return;
         const at = hit?.anchor ?? p;
-        const via: ViaItem = { id: uid(), kind: 'via', layer: copperLayerFor(d.doc, 'top'), x: at.x, y: at.y, diameter: rules.viaDiameter, drill: rules.viaDrill, ...(hit?.net ? { net: hit.net } : {}) };
+        const via: ViaItem = { id: uid(), kind: 'via', layer: layerIdOf(d.doc, 'top') ?? d.currentLayer, x: at.x, y: at.y, diameter: rules.viaDiameter, drill: rules.viaDrill, ...(hit?.net ? { net: hit.net } : {}) };
         addItems([via]);
         return;
       }
-      case 'zone':
-      case 'outline': {
-        const pts = zonePts.current ?? [];
-        const last = pts[pts.length - 1];
-        if (last && Math.hypot(last.x - p.x, last.y - p.y) < 1e-6) return;
-        zonePts.current = [...pts, p];
-        setPreview({ zone: zonePts.current });
+      case 'slot':
+        drag.current = { kind: 'slot', start: p, cur: p, sx: e.clientX, sy: e.clientY, moved: false };
+        setPreview({ slot: { a: p, b: p, w: SLOT_WIDTH } });
+        return;
+      case 'cut': {
+        const c = cutLine.current;
+        if (!c) {
+          cutLine.current = { a: p };
+          setPreview({ cut: { a: p, b: p } });
+        } else if (!c.b) {
+          const b = e.shiftKey ? constrain(c.a, p) : p;
+          if (Math.hypot(b.x - c.a.x, b.y - c.a.y) < 1e-6) return;
+          c.b = b;
+          setPreview({ cut: { a: c.a, b } });
+        } else {
+          cutLine.current = null;
+          setPreview({});
+          applyCut(d, c.a, c.b, raw);
+        }
         return;
       }
+      case 'outline':
+        if (!zonePts.current && d.doc.type === 'PCB') {
+          const h = outlineHandleAt(d, raw);
+          if (h) {
+            const vs = boardVertices(d.doc).map((v) => ({ ...v }));
+            if (h.kind === 'vertex' && e.shiftKey) {
+              if (vs.length <= 3) toast(t('outline.tooFew'), 'error');
+              else {
+                vs.splice(h.index, 1);
+                commit((doc) => void applyOutline(doc as Doc, vs));
+              }
+              return;
+            }
+            let index = h.index;
+            if (h.kind === 'mid') {
+              const a = vs[h.index];
+              const b = vs[(h.index + 1) % vs.length];
+              index = h.index + 1;
+              vs.splice(index, 0, { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+            }
+            drag.current = { kind: 'vertex', index, verts: vs, started: false, sx: e.clientX, sy: e.clientY };
+            return;
+          }
+        }
+        addPolygonPoint(p);
+        return;
+      case 'zone':
+      case 'cutout':
+        addPolygonPoint(p);
+        return;
       case 'place': {
         if (!s.placement || !layer) return;
         const item = makePlacedItem(d.doc, s.placement, raw, layer, s.settings.snap, lookup, s.settings.snapStep);
@@ -734,6 +923,46 @@ export function Canvas() {
           });
           return;
         }
+        case 'label': {
+          if (!g.started) {
+            if (Math.hypot(e.clientX - g.sx, e.clientY - g.sy) < 4) return;
+            g.started = true;
+            beginGesture();
+          }
+          let dx = raw.x - g.start.x;
+          let dy = raw.y - g.start.y;
+          if (e.shiftKey) {
+            if (Math.abs(dx) > Math.abs(dy)) dy = 0;
+            else dx = 0;
+          }
+          gestureUpdate((doc) => {
+            const fp = doc.items.find((i) => i.id === g.id);
+            if (fp?.kind !== 'footprint') return;
+            const local = labelLocal(fp as FootprintItem, { x: g.at.x + dx, y: g.at.y + dy });
+            const key = g.which === 'ref' ? 'refLabel' : 'valueLabel';
+            fp[key] = { ...fp[key], x: local.x, y: local.y };
+          });
+          return;
+        }
+        case 'vertex': {
+          if (!g.started) {
+            if (Math.hypot(e.clientX - g.sx, e.clientY - g.sy) < 4) return;
+            g.started = true;
+            beginGesture();
+          }
+          g.verts[g.index] = { ...g.verts[g.index], x: p.x, y: p.y };
+          const verts = g.verts.map((v) => ({ ...v }));
+          gestureUpdate((doc) => {
+            if (doc.pcb) doc.pcb.outline = verts;
+          });
+          return;
+        }
+        case 'slot': {
+          if (Math.hypot(e.clientX - g.sx, e.clientY - g.sy) >= 4) g.moved = true;
+          g.cur = e.shiftKey ? constrain(g.start, p) : p;
+          setPreview({ slot: { a: g.start, b: g.moved ? g.cur : g.start, w: g.moved ? SLOT_WIDTH : ROUND_CUTOUT } });
+          return;
+        }
         case 'endpoint': {
           g.started = true;
           const pt = nearPin(raw, d) ?? p;
@@ -784,11 +1013,20 @@ export function Canvas() {
     lastCursor.current = raw;
     if (s.tool === 'track' && route.current) {
       const r = route.current;
-      showRoute(r, routeTarget(d, raw, copperSideOfLayer(d.doc, r.layer)).at);
+      showRoute(r, routeTarget(d, raw, cuLayerOf(d.doc, r.layer)).at);
       return;
     }
-    if ((s.tool === 'zone' || s.tool === 'outline') && zonePts.current) {
+    if ((s.tool === 'zone' || s.tool === 'outline' || s.tool === 'cutout') && zonePts.current) {
       setPreview({ zone: [...zonePts.current, p] });
+      return;
+    }
+    if (s.tool === 'cut' && cutLine.current) {
+      const c = cutLine.current;
+      if (!c.b) setPreview({ cut: { a: c.a, b: e.shiftKey ? constrain(c.a, p) : p } });
+      else {
+        const vs = cutOutline(d.doc, c.a, c.b, raw);
+        setPreview({ cut: { a: c.a, b: c.b, keep: vs ? elementsPolygon(outlineElements(vs)) : undefined } });
+      }
       return;
     }
     if (s.tool === 'track' || s.tool === 'via') {
@@ -851,6 +1089,33 @@ export function Canvas() {
       case 'resize':
         endGesture();
         return;
+      case 'label':
+        if (g.started) endGesture();
+        return;
+      case 'vertex': {
+        if (!g.started) {
+          // a click on a middle mark adds a corner there
+          if (g.verts.length !== boardVertices(d.doc).length) commit((doc) => void applyOutline(doc as Doc, g.verts));
+          return;
+        }
+        if (!isSimpleOutline(g.verts)) {
+          cancelGesture();
+          toast(t('outline.invalid'), 'error');
+          return;
+        }
+        gestureUpdate((doc) => void applyOutline(doc as Doc, g.verts));
+        endGesture();
+        return;
+      }
+      case 'slot': {
+        setPreview({});
+        const layer = d.doc.layers.find((l) => l.role === 'outline')?.id ?? d.currentLayer;
+        const cut: CutoutItem = g.moved
+          ? { id: uid(), kind: 'cutout', layer, points: [g.start, g.cur], width: SLOT_WIDTH }
+          : { id: uid(), kind: 'cutout', layer, points: [g.start], width: ROUND_CUTOUT };
+        addItems([cut]);
+        return;
+      }
       case 'shape': {
         setPreview({});
         const r = normRect(g.start.x, g.start.y, g.cur.x, g.cur.y);
@@ -884,6 +1149,10 @@ export function Canvas() {
       finishOutline();
       return;
     }
+    if (tl === 'cutout') {
+      finishCutout();
+      return;
+    }
     if (!d || tl !== 'select') return;
     const hit = hitTest(d, toWorld(e.clientX, e.clientY));
     if (hit) window.dispatchEvent(new CustomEvent('bb:focus-props', { detail: hit.kind === 'text' ? 'text' : 'name' }));
@@ -900,6 +1169,15 @@ export function Canvas() {
     }
     if (s.tool === 'outline' && zonePts.current) {
       finishOutline();
+      return;
+    }
+    if (s.tool === 'cutout' && zonePts.current) {
+      finishCutout();
+      return;
+    }
+    if (s.tool === 'cut' && cutLine.current) {
+      cutLine.current = null;
+      setPreview({});
       return;
     }
     if (chainStart.current || route.current || s.tool === 'place') {
@@ -1073,6 +1351,20 @@ export function Canvas() {
                   <polyline points={preview.route.pts.map((q) => `${q.x},${q.y}`).join(' ')} fill="none" stroke="#ffffff" strokeOpacity={0.6} strokeWidth={1 / z} />
                 </g>
               )}
+              {preview.slot && (
+                <g pointerEvents="none">
+                  <line x1={preview.slot.a.x} y1={preview.slot.a.y} x2={preview.slot.b.x} y2={preview.slot.b.y} stroke="var(--bb-accent)" strokeOpacity={0.3} strokeWidth={preview.slot.w} strokeLinecap="round" />
+                  <line x1={preview.slot.a.x} y1={preview.slot.a.y} x2={preview.slot.b.x} y2={preview.slot.b.y} stroke="var(--bb-accent)" strokeWidth={1 / z} />
+                </g>
+              )}
+              {preview.cut && (
+                <g pointerEvents="none">
+                  {preview.cut.keep && <polygon points={preview.cut.keep.map((q) => `${q.x},${q.y}`).join(' ')} fill="var(--bb-accent)" fillOpacity={0.18} stroke="var(--bb-accent)" strokeWidth={2 / z} />}
+                  <line x1={preview.cut.a.x} y1={preview.cut.a.y} x2={preview.cut.b.x} y2={preview.cut.b.y} stroke="#ef4444" strokeWidth={2 / z} strokeDasharray={`${6 / z} ${4 / z}`} />
+                  <circle cx={preview.cut.a.x} cy={preview.cut.a.y} r={3 / z} fill="#ef4444" />
+                </g>
+              )}
+              {tool === 'outline' && doc.type === 'PCB' && !preview.zone && <OutlineHandles doc={doc} z={z} />}
               {preview.zone && (
                 <polygon
                   points={preview.zone.map((q) => `${q.x},${q.y}`).join(' ')}
@@ -1214,6 +1506,23 @@ function constrain(from: Pt, to: Pt): Pt {
   const sa = Math.round(a / step) * step;
   const len = Math.abs(Math.cos(sa)) > 0.5 && Math.abs(Math.sin(sa)) > 0.5 ? Math.max(Math.abs(dx), Math.abs(dy)) * Math.SQRT2 : Math.hypot(dx, dy);
   return { x: Math.round(from.x + Math.cos(sa) * len), y: Math.round(from.y + Math.sin(sa) * len) };
+}
+
+/** Corners (squares) and edge middles (circles) of the board outline, for dragging. */
+function OutlineHandles({ doc, z }: { doc: Doc; z: number }) {
+  const hs = HANDLE_PX / z;
+  const vs = boardVertices(doc);
+  return (
+    <g pointerEvents="none">
+      {vs.map((v, i) => {
+        const w = vs[(i + 1) % vs.length];
+        return <circle key={`m${i}`} cx={(v.x + w.x) / 2} cy={(v.y + w.y) / 2} r={hs / 3} fill="var(--bb-accent)" fillOpacity={0.5} stroke="#fff" strokeWidth={1 / z} />;
+      })}
+      {vs.map((v, i) => (
+        <rect key={`v${i}`} x={v.x - hs / 2} y={v.y - hs / 2} width={hs} height={hs} fill="#fff" stroke="var(--bb-accent)" strokeWidth={1.5 / z} />
+      ))}
+    </g>
+  );
 }
 
 function SelectionOverlay({ item, z, single, lookup }: { item: Item; z: number; single: boolean; lookup: (r: string) => PartDef | undefined }) {

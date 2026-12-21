@@ -33,6 +33,8 @@ function fp(
     name: id,
     value: '',
     nets,
+    // copper tests: no designator on the silkscreen (silk checks: silk.test.ts)
+    refLabel: { visible: false },
     footprint: { id: 'test', name: 'test', description: '', category: 'test', pads, silk: [], courtyard: opts.courtyard ?? { x: 0, y: 0, w: 0, h: 0 } },
   };
 }

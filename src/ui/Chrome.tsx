@@ -20,7 +20,8 @@ export function ToolRail() {
   const groups: Command[][] = pcb
     ? [
         [c.select, c.pan],
-        [c.track, c.via, c.zone, c.outline],
+        [c.track, c.via, c.zone],
+        [c.outline, c.cutout, c.slot, c.cutBoard],
         [c.wire, c.box, c.ellipse, c.text],
         [c.measure, c.check, c.drc],
       ]
@@ -103,6 +104,9 @@ const HINTS: Record<string, I18nKey> = {
   via: 'hint.via',
   zone: 'hint.zone',
   outline: 'hint.outline',
+  cutout: 'hint.cutout',
+  slot: 'hint.slot',
+  cut: 'hint.cut',
 };
 
 function CursorReadout() {
@@ -131,7 +135,7 @@ export function StatusBar() {
   const magnetic = useStore((s) => s.settings.magnetic);
   return (
     <footer className="flex h-7 shrink-0 items-center gap-4 border-t border-line bg-panel px-3 text-[11.5px] text-muted">
-      <span className="truncate max-md:hidden">{t(HINTS[tool] ?? 'hint.select')}</span>
+      <span className="truncate max-md:hidden">{t(tool === 'outline' && ds?.doc.type === 'PCB' ? 'hint.outlineEdit' : (HINTS[tool] ?? 'hint.select'))}</span>
       <span className="ml-auto" />
       {ds && (
         <>

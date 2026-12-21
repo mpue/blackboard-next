@@ -4,8 +4,11 @@
 // layer in physical stacking order instead of item by item.
 
 import { memo } from 'react';
-import type { CopperSide, Doc, FootprintGraphic, FootprintItem, Item, Layer, LayerRole, PadDef, TrackItem, ViaItem, ZoneItem } from '../model/types.ts';
-import { footprintToWorld, footprintTransform } from '../pcb/geometry.ts';
+import type { CopperSide, CuLayer, Doc, FootprintGraphic, FootprintItem, Item, Layer, LayerRole, PadDef, SilkSettings, TrackItem, ViaItem, ZoneItem } from '../model/types.ts';
+import { footprintToWorld, footprintTransform, padSides } from '../pcb/geometry.ts';
+import { copperStack, cuOfLayer, innerColor, viaLayers } from '../pcb/stack.ts';
+import { labelSegments, placeLabel, segmentsPath, type PlacedLabel } from '../pcb/silk.ts';
+import { textItemStrokes } from '../pcb/fab/layers.ts';
 import { mm } from '../pcb/units.ts';
 import { outlinePath } from '../pcb/outline.ts';
 import { ItemView, type RenderFlags } from './ItemView.tsx';
@@ -35,9 +38,9 @@ export interface PcbRenderOptions extends RenderFlags {
 interface Palette {
   substrate: string;
   edge: string;
-  copper: Record<CopperSide, string>;
+  copper: (cu: CuLayer) => string;
   zoneOpacity: number;
-  pad: Record<CopperSide, string>;
+  pad: (cu: CuLayer) => string;
   thtPad: string;
   hole: string;
   silk: Record<CopperSide, string>;
@@ -50,21 +53,24 @@ function palette(layers: Layer[], realistic: boolean): Palette {
     return {
       substrate: '#145c34',
       edge: '#0c3d22',
-      copper: { top: '#2b8a4f', bottom: '#2b8a4f' },
+      copper: () => '#2b8a4f',
       zoneOpacity: 1,
-      pad: { top: '#d7d9db', bottom: '#d7d9db' },
+      pad: () => '#d7d9db',
       thtPad: '#d7d9db',
       hole: '#0b0f0c',
       silk: { top: '#f4f4f0', bottom: '#f4f4f0' },
       padText: '#00000000',
     };
   }
+  const top = color('top-copper', '#d6453d');
+  const bottom = color('bottom-copper', '#3d7fd6');
+  const inner = new Map(layers.filter((l) => l.role === 'inner-copper' && l.inner).map((l) => [`in${l.inner}`, l.color]));
   return {
     substrate: '#0f1913',
     edge: '#e8d44d',
-    copper: { top: color('top-copper', '#d6453d'), bottom: color('bottom-copper', '#3d7fd6') },
+    copper: (cu) => (cu === 'top' ? top : cu === 'bottom' ? bottom : (inner.get(cu) ?? innerColor(Number(cu.slice(2)) || 1))),
     zoneOpacity: 0.55,
-    pad: { top: color('top-copper', '#d6453d'), bottom: color('bottom-copper', '#3d7fd6') },
+    pad: (cu) => (cu === 'top' ? top : cu === 'bottom' ? bottom : (inner.get(cu) ?? innerColor(Number(cu.slice(2)) || 1))),
     thtPad: '#c9a94a',
     hole: '#05080a',
     silk: { top: color('top-silk', '#f2f2f2'), bottom: color('bottom-silk', '#e3c76b') },
@@ -111,29 +117,21 @@ function Graphic({ g, color }: { g: FootprintGraphic; color: string }) {
 
 const isTht = (pad: PadDef) => !!pad.drill && !pad.npth;
 
-/** Readable text: rotations between 90° and 270° are turned by 180°. */
-function uprightAngle(deg: number): number {
-  const a = ((deg % 360) + 360) % 360;
-  return a > 90 && a <= 270 ? a - 180 : a;
+/** A designator or value in the stroke font, exactly as it is manufactured. */
+function Label({ l, color }: { l: PlacedLabel; color: string }) {
+  return <path d={segmentsPath(labelSegments(l))} fill="none" stroke={color} strokeWidth={l.width} strokeLinecap="round" strokeLinejoin="round" />;
 }
 
-export const DESIGNATOR_SIZE = mm(1.1);
-
-function Designator({ fp, color }: { fp: FootprintItem; color: string }) {
-  const off = fp.refOffset ?? fp.footprint.refPos ?? { x: 0, y: fp.footprint.courtyard.y - mm(0.8) };
-  const at = footprintToWorld(fp, off);
-  const rot = uprightAngle(fp.rotation);
-  const t = `rotate(${rot} ${at.x} ${at.y})${fp.side === 'bottom' ? ` translate(${2 * at.x} 0) scale(-1 1)` : ''}`;
-  return (
-    <text x={at.x} y={at.y} transform={t} fontSize={DESIGNATOR_SIZE} fontFamily='"Inter", Arial, sans-serif' fontWeight={600} fill={color} textAnchor="middle" dominantBaseline="central">
-      {fp.name}
-    </text>
-  );
+/** Text items on physical layers in the stroke font of the Gerber output. */
+function StrokeTextItem({ it, color, mirror }: { it: TextItem; color: string; mirror: boolean }) {
+  const t = textItemStrokes(it, mirror);
+  if (!t) return null;
+  return <path d={segmentsPath(t.segs)} fill="none" stroke={color} strokeWidth={t.width} strokeLinecap="round" strokeLinejoin="round" />;
 }
 
 // ---- per item, per layer --------------------------------------------------------------------
 
-const FootprintCopper = memo(function FootprintCopper({ fp, side, color, thtColor, highlight }: { fp: FootprintItem; side: CopperSide; color: string; thtColor: string; highlight?: Set<string> }) {
+const FootprintCopper = memo(function FootprintCopper({ fp, side, color, thtColor, highlight }: { fp: FootprintItem; side: CuLayer; color: string; thtColor: string; highlight?: Set<string> }) {
   const pads = fp.footprint.pads.map((pad, i) => ({ pad, i })).filter(({ pad }) => !pad.npth && (pad.drill ? true : fp.side === side));
   if (!pads.length) return null;
   return (
@@ -148,7 +146,9 @@ const FootprintCopper = memo(function FootprintCopper({ fp, side, color, thtColo
   );
 });
 
-const FootprintSilk = memo(function FootprintSilk({ fp, color, showNames }: { fp: FootprintItem; color: string; showNames: boolean }) {
+const FootprintSilk = memo(function FootprintSilk({ fp, color, showNames, silk }: { fp: FootprintItem; color: string; showNames: boolean; silk?: SilkSettings }) {
+  const ref = placeLabel(fp, 'ref', silk);
+  const value = placeLabel(fp, 'value', silk);
   return (
     <g>
       <g transform={footprintTransform(fp)}>
@@ -156,7 +156,8 @@ const FootprintSilk = memo(function FootprintSilk({ fp, color, showNames }: { fp
           <Graphic key={i} g={g} color={color} />
         ))}
       </g>
-      {showNames && <Designator fp={fp} color={color} />}
+      {showNames && ref.visible && <Label l={ref} color={color} />}
+      {value.visible && <Label l={value} color={color} />}
     </g>
   );
 });
@@ -210,50 +211,58 @@ export const PcbView = memo(function PcbView({ doc, idPrefix, opts, mirror }: { 
   const visible = (role: LayerRole) => byRole(role)?.visible ?? true;
   const opacityOf = (role: LayerRole) => byRole(role)?.opacity ?? 1;
   const idsOfRole = (role: LayerRole) => new Set(doc.layers.filter((l) => l.role === role).map((l) => l.id));
-  const topCu = idsOfRole('top-copper');
-  const botCu = idsOfRole('bottom-copper');
-  const layerSide = (id: string): CopperSide | undefined => (topCu.has(id) ? 'top' : botCu.has(id) ? 'bottom' : undefined);
+  const stack = copperStack(doc);
+  const cuLayers = new Map<CuLayer, Layer[]>();
+  for (const l of doc.layers) {
+    const cu = cuOfLayer(l);
+    if (cu) cuLayers.set(cu, [...(cuLayers.get(cu) ?? []), l]);
+  }
+  const cuOf = new Map(doc.layers.flatMap((l) => (cuOfLayer(l) ? [[l.id, cuOfLayer(l)!] as const] : [])));
+  const cuVisible = (cu: CuLayer) => (cuLayers.get(cu) ?? []).some((l) => l.visible);
+  const cuOpacity = (cu: CuLayer) => cuLayers.get(cu)?.[0]?.opacity ?? 1;
 
   const footprints = doc.items.filter((i): i is FootprintItem => i.kind === 'footprint');
   const tracks = doc.items.filter((i): i is TrackItem => i.kind === 'track');
   const vias = doc.items.filter((i): i is ViaItem => i.kind === 'via');
   const zones = doc.items.filter((i): i is ZoneItem => i.kind === 'zone');
-  const others = doc.items.filter((i) => i.kind !== 'footprint' && i.kind !== 'track' && i.kind !== 'via' && i.kind !== 'zone');
+  const others = doc.items.filter((i) => i.kind !== 'footprint' && i.kind !== 'track' && i.kind !== 'via' && i.kind !== 'zone' && i.kind !== 'cutout');
   const hl = opts.highlight;
   const edge = outlinePath(doc);
-  const activeSide = opts.activeLayer ? layerSide(opts.activeLayer) : undefined;
-  // seen from below the bottom side is in front
-  const front: CopperSide = mirror ? 'bottom' : activeSide ?? 'top';
-  const back: CopperSide = front === 'top' ? 'bottom' : 'top';
-  const role = (side: CopperSide, kind: 'copper' | 'silk'): LayerRole => `${side}-${kind}` as LayerRole;
+  const activeCu = opts.activeLayer ? cuOf.get(opts.activeLayer) : undefined;
+  // seen from below the bottom side is in front; the layer being edited comes first
+  const outerFront: CopperSide = mirror || activeCu === 'bottom' ? 'bottom' : 'top';
+  const front: CuLayer = mirror ? 'bottom' : (activeCu ?? 'top');
+  const frontAt = stack.indexOf(front);
+  // the other copper layers far to near, so that nearer layers cover farther ones
+  const backLayers = stack.filter((cu) => cu !== front).sort((a, b) => Math.abs(stack.indexOf(b) - frontAt) - Math.abs(stack.indexOf(a) - frontAt));
+  const backSilk: CopperSide = outerFront === 'top' ? 'bottom' : 'top';
   const flags = { ...opts, mirror: false };
 
-  const otherItemsOn = (role_: LayerRole) => {
-    const ids = idsOfRole(role_);
-    return others.filter((i) => ids.has(i.layer));
-  };
-  // texts on the bottom side are mirrored, as seen through the board from the top
-  const legacy = (items: Item[], layerRole: LayerRole) =>
+  const otherItemsOn = (ids: Set<string>) => others.filter((i) => ids.has(i.layer));
+  // texts on the bottom side are mirrored, as seen through the board from the top;
+  // on physical layers they are drawn in the stroke font of the Gerber output
+  const legacy = (items: Item[], bottom: boolean, strokeColor?: string) =>
     items.map((it) =>
-      it.kind === 'text' && layerRole.startsWith('bottom') ? (
+      it.kind === 'text' && strokeColor ? (
+        <StrokeTextItem key={it.id} it={it} color={strokeColor} mirror={bottom} />
+      ) : it.kind === 'text' && bottom ? (
         // mirrored around its own centre, so it stays where it is picked
         <g key={it.id} transform={`translate(${2 * textCentreX(it)} 0) scale(-1 1)`}>
           <ItemView item={it} flags={flags} bottomLayer />
         </g>
       ) : (
-        <ItemView key={it.id} item={it} flags={flags} bottomLayer={layerRole.startsWith('bottom')} />
+        <ItemView key={it.id} item={it} flags={flags} bottomLayer={bottom} />
       ),
     );
 
-  const copperLayer = (side: CopperSide, dim: boolean) => {
-    const lr = role(side, 'copper');
-    if (!visible(lr)) return null;
-    // in the realistic view the far side is hidden by the opaque board
-    if (opts.realistic && side !== front) return null;
-    const ids = side === 'top' ? topCu : botCu;
-    const color = pal.copper[side];
+  const copperLayer = (side: CuLayer, dim: boolean) => {
+    if (!cuVisible(side)) return null;
+    // in the realistic view only the outer side in front is seen through the mask
+    if (opts.realistic && side !== outerFront) return null;
+    const ids = new Set((cuLayers.get(side) ?? []).map((l) => l.id));
+    const color = pal.copper(side);
     return (
-      <g key={lr} opacity={(dim ? 0.45 : 1) * opacityOf(lr)}>
+      <g key={`cu-${side}`} opacity={(dim ? 0.45 : 1) * cuOpacity(side)}>
         {zones
           .filter((z) => ids.has(z.layer))
           .map((z) => (
@@ -265,25 +274,60 @@ export const PcbView = memo(function PcbView({ doc, idPrefix, opts, mirror }: { 
             <Track key={t.id} t={t} color={color} hl={!!hl?.has(t.id)} />
           ))}
         {footprints.map((fp) => (
-          <FootprintCopper key={fp.id} fp={fp} side={side} color={pal.pad[side]} thtColor={pal.thtPad} highlight={hl} />
+          <FootprintCopper key={fp.id} fp={fp} side={side} color={pal.pad(side)} thtColor={pal.thtPad} highlight={hl} />
         ))}
-        {legacy(otherItemsOn(lr), lr)}
+        {legacy(otherItemsOn(ids), side === 'bottom', color)}
       </g>
     );
   };
 
   const silkLayer = (side: CopperSide, dim: boolean) => {
-    const lr = role(side, 'silk');
+    const lr: LayerRole = side === 'top' ? 'top-silk' : 'bottom-silk';
     if (!visible(lr)) return null;
-    if (opts.realistic && side !== front) return null;
+    if (opts.realistic && side !== outerFront) return null;
     return (
-      <g key={lr} opacity={(dim ? 0.35 : 1) * opacityOf(lr)}>
+      <g key={lr} opacity={(dim ? 0.35 : 1) * opacityOf(lr)} mask={clipSilk ? `url(#${idPrefix}-silkmask-${side})` : undefined}>
         {footprints
           .filter((fp) => fp.side === side)
           .map((fp) => (
-            <FootprintSilk key={fp.id} fp={fp} color={pal.silk[side]} showNames={opts.showNames} />
+            <FootprintSilk key={fp.id} fp={fp} color={pal.silk[side]} showNames={opts.showNames} silk={doc.pcb?.silk} />
           ))}
-        {legacy(otherItemsOn(lr), lr)}
+        {legacy(otherItemsOn(idsOfRole(lr)), side === 'bottom', pal.silk[side])}
+      </g>
+    );
+  };
+
+  // the realistic view shows the silkscreen as made: not printed onto pads
+  const clipSilk = opts.realistic && doc.pcb?.silk?.clipPads !== false;
+  const silkMask = (side: CopperSide) => (
+    <mask key={side} id={`${idPrefix}-silkmask-${side}`} maskUnits="userSpaceOnUse" x={-doc.width} y={-doc.height} width={3 * doc.width} height={3 * doc.height}>
+      <rect x={-doc.width} y={-doc.height} width={3 * doc.width} height={3 * doc.height} fill="#ffffff" />
+      {footprints.map((fp) => (
+        <g key={fp.id} transform={footprintTransform(fp)}>
+          {fp.footprint.pads.map((pad, i) => (pad.npth || padSides(fp, pad, stack).includes(side) ? <PadShape key={i} pad={pad} fill="#000000" grow={mm(0.05)} /> : null))}
+        </g>
+      ))}
+    </mask>
+  );
+
+  /** Through vias grey; blind and buried vias show the colours of their first and last layer. */
+  const viaView = (v: ViaItem) => {
+    const span = viaLayers(v, stack);
+    if (!span.some(cuVisible)) return null;
+    const r = v.diameter / 2;
+    const through = span.length >= stack.length;
+    return (
+      <g key={v.id}>
+        {opts.realistic || through ? (
+          <circle cx={v.x} cy={v.y} r={r} fill={opts.realistic ? pal.copper(outerFront) : '#b8b8b8'} />
+        ) : (
+          <>
+            <circle cx={v.x} cy={v.y} r={r} fill={pal.copper(span[span.length - 1])} />
+            <path d={`M${v.x - r} ${v.y}A${r} ${r} 0 0 1 ${v.x + r} ${v.y}Z`} fill={pal.copper(span[0])} />
+            <circle cx={v.x} cy={v.y} r={r * 0.78} fill="none" stroke="#ffffff" strokeOpacity={0.7} strokeWidth={r * 0.12} />
+          </>
+        )}
+        {hl?.has(v.id) && <circle cx={v.x} cy={v.y} r={r} fill="#ffffff" fillOpacity={0.55} />}
       </g>
     );
   };
@@ -300,29 +344,21 @@ export const PcbView = memo(function PcbView({ doc, idPrefix, opts, mirror }: { 
           </pattern>
         )}
         <clipPath id={`${idPrefix}-pcbclip`}>
-          <path d={edge} />
+          <path d={edge} clipRule="evenodd" />
         </clipPath>
+        {clipSilk && silkMask(outerFront)}
       </defs>
-      {/* substrate */}
-      <path d={edge} fill={pal.substrate} />
+      {/* substrate; cut-outs are holes (even-odd) */}
+      <path d={edge} fill={pal.substrate} fillRule="evenodd" />
       {opts.realistic && <path d={edge} fill="none" stroke="#c8b27a" strokeWidth={mm(0.15)} />}
-      {opts.grid && !opts.realistic && <path d={edge} fill={`url(#${idPrefix}-pcbgrid)`} />}
+      {opts.grid && !opts.realistic && <path d={edge} fill={`url(#${idPrefix}-pcbgrid)`} fillRule="evenodd" />}
 
       <g clipPath={opts.realistic ? `url(#${idPrefix}-pcbclip)` : undefined}>
-        {silkLayer(back, true)}
-        {copperLayer(back, true)}
+        {silkLayer(backSilk, true)}
+        {backLayers.map((cu) => copperLayer(cu, true))}
         {copperLayer(front, false)}
-        {/* vias go through both copper layers */}
-        {(visible('top-copper') || visible('bottom-copper')) && (
-          <g>
-            {vias.map((v) => (
-              <g key={v.id}>
-                <circle cx={v.x} cy={v.y} r={v.diameter / 2} fill={opts.realistic ? pal.copper[front] : '#b8b8b8'} />
-                {hl?.has(v.id) && <circle cx={v.x} cy={v.y} r={v.diameter / 2} fill="#ffffff" fillOpacity={0.55} />}
-              </g>
-            ))}
-          </g>
-        )}
+        {/* vias connect two or more copper layers */}
+        <g>{vias.map(viaView)}</g>
         {/* drill holes */}
         <g>
           {vias.map((v) => (
@@ -336,7 +372,7 @@ export const PcbView = memo(function PcbView({ doc, idPrefix, opts, mirror }: { 
             ) : null,
           )}
         </g>
-        {silkLayer(front, false)}
+        {silkLayer(outerFront, false)}
         {showPadNumbers && footprints.map((fp) => <PadNumbers key={fp.id} fp={fp} color={pal.padText} />)}
       </g>
 
@@ -344,13 +380,13 @@ export const PcbView = memo(function PcbView({ doc, idPrefix, opts, mirror }: { 
       {(outline?.visible ?? true) && (
         <g opacity={outline?.opacity ?? 1}>
           {!opts.realistic && <path d={edge} fill="none" stroke={pal.edge} strokeWidth={mm(0.15)} />}
-          {legacy(otherItemsOn('outline'), 'outline')}
+          {legacy(otherItemsOn(idsOfRole('outline')), false)}
         </g>
       )}
       {/* user layers without a physical role */}
       {legacy(
         others.filter((i) => !doc.layers.find((l) => l.id === i.layer)?.role),
-        'top-silk',
+        false,
       )}
     </g>
   );

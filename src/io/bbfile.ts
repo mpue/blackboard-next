@@ -20,6 +20,8 @@ interface DocExtension {
   pcb?: PcbSettings;
   /** by layer index */
   layerRoles?: (LayerRole | null)[];
+  /** number of inner copper layers, by layer index */
+  layerInner?: (number | null)[];
   /** items without a BoardBean: position in the item list (z-order) and layer index */
   items?: { index: number; layer: number; item: Item }[];
 }
@@ -32,6 +34,7 @@ export function documentExtension(doc: Doc): DocExtension | undefined {
   if (!LEGACY_TYPES.includes(doc.type)) ext.type = doc.type;
   if (doc.pcb) ext.pcb = doc.pcb;
   if (doc.layers.some((l) => l.role)) ext.layerRoles = doc.layers.map((l) => l.role ?? null);
+  if (doc.layers.some((l) => l.inner)) ext.layerInner = doc.layers.map((l) => l.inner ?? null);
   const layerIndex = new Map(doc.layers.map((l, i) => [l.id, i]));
   const items = doc.items.flatMap((item, index) => (isPcbItem(item) ? [{ index, layer: layerIndex.get(item.layer) ?? 0, item }] : []));
   if (items.length) ext.items = items;
@@ -44,6 +47,9 @@ export function applyExtension(doc: Doc, ext: DocExtension): void {
   if (ext.pcb) doc.pcb = ext.pcb;
   ext.layerRoles?.forEach((role, i) => {
     if (role && doc.layers[i]) doc.layers[i].role = role;
+  });
+  ext.layerInner?.forEach((n, i) => {
+    if (n && doc.layers[i]) doc.layers[i].inner = n;
   });
   if (!ext.items?.length) return;
   // legacy items keep their relative order and fill the gaps between the extension items

@@ -3,12 +3,13 @@
 // clearance to foreign copper by construction (and checks every result exactly)
 // and rips up blocking routes when a connection fails.
 
-import type { CopperSide, DesignRules, Doc, TrackItem, ViaItem } from '../model/types.ts';
+import type { CuLayer, DesignRules, Doc, TrackItem, ViaItem } from '../model/types.ts';
 import type { Pt } from '../geometry/geom.ts';
 import { uid } from '../model/id.ts';
 import { copperShapeBounds, footprintToWorld, isPowerNet, shapeGap, trackShape, viaShape, type CopperShape } from './geometry.ts';
 import { computePcbConnectivity, ratsnest } from './connectivity.ts';
-import { copperLayers, trackWidthFor } from './route.ts';
+import { trackWidthFor } from './route.ts';
+import { copperStack, layerIdOf, routingStack } from './stack.ts';
 import { defaultRules } from './defaults.ts';
 import { shapeCentroid } from './spatial.ts';
 import { mm } from './units.ts';
@@ -47,25 +48,26 @@ const SAFE = 1e-5;
 const TOUCH = 1e-6;
 const DX = [1, 1, 0, -1, -1, -1, 0, 1];
 const DY = [0, 1, 1, 1, 0, -1, -1, -1];
-const FROM_VIA = 8;
-const FROM_START = 9;
+const FROM_START = 8;
+/** FROM_VIA + layer: reached by a via from that layer */
+const FROM_VIA = 16;
 /** cost factor of the straight piece between a pad centre (or track) and its first grid cell */
 const ATTACH = 1.2;
 /** extra cost per grid step through foreign routes when looking for routes to rip up */
 const RIP_PENALTY = 25;
-/** extra cost factor for steps across the preferred direction of a layer (top: horizontal, bottom: vertical) */
+/** extra cost factor for steps across the preferred direction of a layer (alternating: top horizontal, next vertical …) */
 const CROSS = 0.15;
 const MAX_TRIES = 6;
 /** A* expansions (at least, else 1/16 of the nodes) after which a search checks by flood fill whether a target is reachable at all */
 const FLOOD_AFTER = 8192;
-/** cells per layer; coarser grids beyond */
-const MAX_CELLS = 1_500_000;
+/** cells over all layers (the memory budget of two layers); coarser grids beyond */
+const MAX_CELLS = 3_000_000;
 
 // ---- copper and geometry helpers ------------------------------------------------------------
 
 interface Cu {
   shape: CopperShape;
-  /** bit 1 top, bit 2 bottom */
+  /** one bit per copper layer of the stack (bit 0 top) */
   sides: number;
   /** net index; BLOCK for holes */
   net: number;
@@ -234,11 +236,14 @@ class Grid {
     const b = o.bendCost;
     this.turn = [0, b, 2 * b, 6 * b];
     this.pref = new Float64Array(this.L * 8).fill(1);
-    if (this.L === 2) {
-      for (let d = 0; d < 8; d++) {
-        const horiz = DY[d] === 0, vert = DX[d] === 0;
-        this.pref[d] = vert ? 1 + CROSS : horiz ? 1 : 1 + CROSS / 2;
-        this.pref[8 + d] = horiz ? 1 + CROSS : vert ? 1 : 1 + CROSS / 2;
+    if (this.L >= 2) {
+      for (let li = 0; li < this.L; li++) {
+        for (let d = 0; d < 8; d++) {
+          const horiz = DY[d] === 0, vert = DX[d] === 0;
+          const along = li % 2 === 0 ? horiz : vert;
+          const across = li % 2 === 0 ? vert : horiz;
+          this.pref[li * 8 + d] = across ? 1 + CROSS : along ? 1 : 1 + CROSS / 2;
+        }
       }
     }
     const n2 = this.N * this.L;
@@ -251,7 +256,7 @@ class Grid {
 
     this.sT = [];
     for (let k = 0; k < widths.length * this.L; k++) this.sT.push(new Int32Array(this.N).fill(FREE));
-    this.sV = this.L === 2 ? new Int32Array(this.N).fill(FREE) : undefined;
+    this.sV = this.L >= 2 ? new Int32Array(this.N).fill(FREE) : undefined;
     const sdf = outlineSdf(doc);
     for (let j = 0; j < this.ny; j++) {
       for (let i = 0; i < this.nx; i++) {
@@ -464,12 +469,18 @@ class Grid {
         fs[m] = sid;
         fq[tail++] = m;
       }
-      if (L === 2 && hardV) {
-        const m = (1 - li) * N + cell;
-        const vo = hardV[cell], o = hard[c * L + 1 - li][cell];
-        if (fs[m] !== sid && (vo === FREE || vo === net) && (o === FREE || o === net)) {
-          fs[m] = sid;
-          fq[tail++] = m;
+      if (hardV) {
+        const vo = hardV[cell];
+        if (vo === FREE || vo === net) {
+          for (let l2 = 0; l2 < L; l2++) {
+            if (l2 === li) continue;
+            const m = l2 * N + cell;
+            const o = hard[c * L + l2][cell];
+            if (fs[m] !== sid && (o === FREE || o === net)) {
+              fs[m] = sid;
+              fq[tail++] = m;
+            }
+          }
         }
       }
     }
@@ -583,21 +594,24 @@ class Grid {
         st[m] = open;
         this.push(m, ng + H(x2, y2));
       }
-      if (L === 2 && d0 !== FROM_VIA && hardV) {
-        const vo = hardV[cell];
-        const l2 = 1 - li;
-        const o = hard[c * L + l2][cell];
-        if ((vo === FREE || vo === net) && (o === FREE || o === net)) {
+      // a (through) via to any other layer
+      const vo = hardV ? hardV[cell] : BLOCK;
+      if (d0 < FROM_VIA && (vo === FREE || vo === net)) {
+        const va = soft ? costV![cell] : FREE;
+        for (let l2 = 0; l2 < L; l2++) {
+          if (l2 === li) continue;
+          const o = hard[c * L + l2][cell];
+          if (o !== FREE && o !== net) continue;
           let ng = g0 + this.viaCost;
           if (soft) {
-            const a = costV![cell], b = cost[c * L + l2][cell];
-            if ((a !== FREE && a !== net) || (b !== FREE && b !== net)) ng += RIP_PENALTY;
+            const b = cost[c * L + l2][cell];
+            if ((va !== FREE && va !== net) || (b !== FREE && b !== net)) ng += RIP_PENALTY;
           }
           const m = l2 * N + cell;
           const sm = st[m];
           if (sm !== closed && !(sm === open && ng >= gc[m])) {
             gc[m] = ng;
-            from[m] = FROM_VIA;
+            from[m] = FROM_VIA + li;
             st[m] = open;
             this.push(m, ng + H(x, y));
           }
@@ -611,7 +625,7 @@ class Grid {
       path.push(n);
       const code = from[n];
       if (code === FROM_START) break;
-      if (code === FROM_VIA) n = n < N ? n + N : n - N;
+      if (code >= FROM_VIA) n = (code - FROM_VIA) * N + (n % N);
       else n -= DX[code] + DY[code] * nx;
     }
     return path.reverse();
@@ -644,17 +658,12 @@ interface Route {
 export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (done: number, total: number) => void): AutorouteResult {
   const deadline = performance.now() + (opts.timeLimitMs ?? 20000);
   const rules = doc.pcb?.rules ?? defaultRules();
-  const ids = copperLayers(doc);
-  const sides: CopperSide[] = [];
-  if (rules.copperLayers === 1) {
-    if (ids.bottom) sides.push('bottom');
-    else if (ids.top) sides.push('top');
-  } else {
-    if (ids.top) sides.push('top');
-    if (ids.bottom) sides.push('bottom');
-  }
-  const layerIds = sides.map((s) => ids[s]!);
-  const bitOf = (s: CopperSide) => (s === 'top' ? 1 : 2);
+  const stack = copperStack(doc);
+  const sides: CuLayer[] = routingStack(doc).filter((cu) => layerIdOf(doc, cu));
+  const layerIds = sides.map((s) => layerIdOf(doc, s)!);
+  const bitOf = (s: CuLayer) => 1 << Math.max(0, stack.indexOf(s));
+  /** every copper layer: holes and through vias */
+  const ALL = (1 << stack.length) - 1;
 
   const conn = computePcbConnectivity(doc);
   const only = opts.nets ? new Set(opts.nets) : undefined;
@@ -692,7 +701,7 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
     if (it.kind !== 'footprint') continue;
     for (const pad of it.footprint.pads) {
       const d = pad.npth ? (pad.drill ?? Math.min(pad.w, pad.h)) : 0;
-      if (d > 0) statics.push(makeCu({ pts: [footprintToWorld(it, pad)], r: d / 2 }, 3, BLOCK, -1));
+      if (d > 0) statics.push(makeCu({ pts: [footprintToWorld(it, pad)], r: d / 2 }, ALL, BLOCK, -1));
     }
   }
   const islandOf = (p: Pt, net: string) => {
@@ -714,7 +723,7 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
 
   // grid
   let g = opts.grid && opts.grid > 0 ? opts.grid : mm(0.254);
-  while ((Math.floor(doc.width / g) + 1) * (Math.floor(doc.height / g) + 1) > MAX_CELLS) g *= 1.25;
+  while ((Math.floor(doc.width / g) + 1) * (Math.floor(doc.height / g) + 1) * Math.max(2, sides.length) > MAX_CELLS) g *= 1.25;
   const signalW = rules.trackWidth;
   const powerW = trackWidthFor(doc, 'GND');
   const widths = Math.abs(signalW - powerW) < 1e-9 ? [signalW] : [signalW, powerW];
@@ -886,7 +895,7 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
       }
     }
     for (let v = 0; v < geo.vias.length; v++) {
-      if (!clean({ pts: [geo.vias[v]], r: rules.viaDiameter / 2 }, 3, obs)) return { run: -1, seg: -1, via: v };
+      if (!clean({ pts: [geo.vias[v]], r: rules.viaDiameter / 2 }, ALL, obs)) return { run: -1, seg: -1, via: v };
     }
     return undefined;
   };
@@ -919,8 +928,8 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
       }
     }
     const vias = geo.vias.map((p): ViaItem => {
-      const v: ViaItem = { id: uid(), kind: 'via', layer: ids.top ?? layerIds[0], x: p.x, y: p.y, diameter: rules.viaDiameter, drill: rules.viaDrill, net: cn.name };
-      cu.push(makeCu(viaShape(v), 3, cn.net, node, p));
+      const v: ViaItem = { id: uid(), kind: 'via', layer: layerIdOf(doc, 'top') ?? layerIds[0], x: p.x, y: p.y, diameter: rules.viaDiameter, drill: rules.viaDrill, net: cn.name };
+      cu.push(makeCu(viaShape(v), ALL, cn.net, node, p));
       return v;
     });
     // same net copper the new copper touches joins its group
@@ -973,7 +982,7 @@ export function autoroute(doc: Doc, opts: AutorouteOptions = {}, onProgress?: (d
       if (o !== FREE && o !== cn.net) hit(p, grid.bits[li], (cu) => grid.thr(c, cu.shape.r));
       if (i > 0 && path[i - 1] % N === cell) {
         const v = grid.fV?.[cell] ?? FREE;
-        if (v !== FREE && v !== cn.net) hit(p, 3, () => tv);
+        if (v !== FREE && v !== cn.net) hit(p, ALL, () => tv);
       }
     });
     return out;
